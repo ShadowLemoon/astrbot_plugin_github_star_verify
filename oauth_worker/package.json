@@ -1,0 +1,15 @@
+{
+  "name": "astrbot-github-star-verify-oauth-worker",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Cloudflare Worker GitHub OAuth verification service for astrbot_plugin_github_star_verify",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "test": "node --test test/worker.test.js"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}

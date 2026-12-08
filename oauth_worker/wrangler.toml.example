@@ -1,0 +1,15 @@
+name = "astrbot-github-star-verify-oauth"
+main = "src/index.js"
+compatibility_date = "2025-01-01"
+
+# Create a KV namespace first:
+#   npx wrangler kv namespace create VERIFY_KV
+# Then replace the id below with the generated namespace id.
+[[kv_namespaces]]
+binding = "VERIFY_KV"
+id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
+
+# Configure secrets using wrangler CLI (never commit real secrets):
+#   npx wrangler secret put GITHUB_CLIENT_ID
+#   npx wrangler secret put GITHUB_CLIENT_SECRET
+#   npx wrangler secret put OAUTH_SECRET
