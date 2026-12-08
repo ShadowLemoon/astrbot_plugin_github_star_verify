@@ -686,153 +686,10 @@ class GitHubStarVerifyPlugin(Star):
         existing_scope_gh = await self.github_manager.is_qq_bound_to_repo(uid, scope)
         global_bound_gh = await self.github_manager.get_github_id_for_qq(uid)
 
-        # Validate GitHub username syntax first when submitted, or allow already-bound returning members.
-        if not github_username:
-            # Returning member already verified for THIS exact group/repo can rejoin without re-typing ID.
-            if existing_scope_gh:
-                if self.oauth_auto_approve_join_request:
-                    await self._handle_add_request(event.bot, flag, approve=True)
-                    self._schedule_join_request_notice(
-                        bot=event.bot,
-                        gid=gid,
-                        uid=uid,
-                        github_username=existing_scope_gh,
-                        raw_comment=comment,
-                        outcome="approved",
-                        result_text=f"已自动同意（QQ 已绑定 {existing_scope_gh}）",
-                        include_screenshot=False,
-                    )
-                    logger.info(
-                        f"[GitHub Star Verify] 自动同意已绑定用户 {uid} ({existing_scope_gh}) 加入群 {gid}"
-                    )
-                return
-
-            reject_reason = (
-                _format_bound_missing_reason(global_bound_gh)
-                if global_bound_gh
-                else self.oauth_reject_invalid_reason
-            )
-            notice_reason = (
-                f"请在入群申请中填写你已绑定的 GitHub 用户名（{global_bound_gh}）"
-                if global_bound_gh
-                else self.oauth_reject_invalid_reason
-            )
-            if self.oauth_auto_reject_invalid_request:
-                await self._handle_add_request(
-                    event.bot,
-                    flag,
-                    approve=False,
-                    reason=reject_reason,
-                )
-            self._schedule_join_request_notice(
-                bot=event.bot,
-                gid=gid,
-                uid=uid,
-                github_username="",
-                raw_comment=comment,
-                outcome="rejected"
-                if self.oauth_auto_reject_invalid_request
-                else "pending",
-                result_text=f"已自动拒绝（{notice_reason}）"
-                if self.oauth_auto_reject_invalid_request
-                else "待审核（未识别到有效 GitHub 用户名）",
-                include_screenshot=False,
-            )
-            logger.info(
-                f"[GitHub Star Verify] 群 {gid} 用户 {uid} 入群申请未包含有效 GitHub ID（原文: {comment!r}）"
-            )
-            return
-
-        # Reject repo name or owner/org name mistakenly entered as a personal GitHub username.
-        if policy.repo and self._is_repo_or_owner_name(github_username, policy.repo):
-            repo_reject_reason = "请填写你本人的 GitHub 用户名，不要填写仓库名或组织名"
-            if self.oauth_auto_reject_invalid_request:
-                await self._handle_add_request(
-                    event.bot,
-                    flag,
-                    approve=False,
-                    reason=repo_reject_reason,
-                )
-            self._schedule_join_request_notice(
-                bot=event.bot,
-                gid=gid,
-                uid=uid,
-                github_username="",
-                raw_comment=github_username,
-                outcome="rejected"
-                if self.oauth_auto_reject_invalid_request
-                else "pending",
-                result_text=f"已自动拒绝（{repo_reject_reason}）"
-                if self.oauth_auto_reject_invalid_request
-                else f"待审核（{repo_reject_reason}）",
-                include_screenshot=False,
-            )
-            logger.info(
-                f"[GitHub Star Verify] 拒绝群 {gid} 用户 {uid} 入群申请：填写了仓库名或组织名 ({github_username})"
-            )
-            return
-
-        # Global 1-to-1 invariant: a QQ already bound to GitHub A cannot apply with GitHub B in another group.
-        if global_bound_gh and github_username.lower() != global_bound_gh.lower():
-            mismatch_reason = _format_bound_mismatch_reason(global_bound_gh)
-            mismatch_notice = f"该 QQ 已绑定 GitHub 账号 {global_bound_gh}，请填写一致的 GitHub 用户名"
-            if self.oauth_auto_reject_invalid_request:
-                await self._handle_add_request(
-                    event.bot,
-                    flag,
-                    approve=False,
-                    reason=mismatch_reason,
-                )
-            self._schedule_join_request_notice(
-                bot=event.bot,
-                gid=gid,
-                uid=uid,
-                github_username=github_username,
-                raw_comment=comment,
-                outcome="rejected"
-                if self.oauth_auto_reject_invalid_request
-                else "pending",
-                result_text=f"已自动拒绝（{mismatch_notice}）"
-                if self.oauth_auto_reject_invalid_request
-                else f"待审核（{mismatch_notice}）",
-                include_screenshot=False,
-            )
-            logger.info(
-                f"[GitHub Star Verify] 拒绝群 {gid} 用户 {uid} 入群申请：QQ 已全局绑定 {global_bound_gh}，与填写的 {github_username} 不一致"
-            )
-            return
-
-        # Global 1-to-1 invariant: a GitHub ID bound to another QQ in any group cannot be reused.
-        bound_qq = await self.github_manager.get_qq_for_github_id(github_username)
-        if bound_qq and bound_qq != uid:
-            if self.oauth_auto_reject_invalid_request:
-                await self._handle_add_request(
-                    event.bot,
-                    flag,
-                    approve=False,
-                    reason=self.oauth_reject_bound_reason,
-                )
-            self._schedule_join_request_notice(
-                bot=event.bot,
-                gid=gid,
-                uid=uid,
-                github_username=github_username,
-                raw_comment=comment,
-                outcome="rejected"
-                if self.oauth_auto_reject_invalid_request
-                else "pending",
-                result_text=f"已自动拒绝（{self.oauth_reject_bound_reason}）"
-                if self.oauth_auto_reject_invalid_request
-                else f"待审核（{self.oauth_reject_bound_reason}）",
-                include_screenshot=False,
-            )
-            logger.info(
-                f"[GitHub Star Verify] 拒绝群 {gid} 用户 {uid} 入群申请：GitHub ID {github_username} 已被 QQ {bound_qq} 绑定"
-            )
-            return
-
-        # Returning member already verified for this exact group/repo with matching GitHub ID.
-        if existing_scope_gh:
+        # Returning member already verified for this exact group/repo.
+        if existing_scope_gh and (
+            not github_username or github_username.lower() == existing_scope_gh.lower()
+        ):
             if self.oauth_auto_approve_join_request:
                 await self._handle_add_request(event.bot, flag, approve=True)
                 self._schedule_join_request_notice(
@@ -849,6 +706,97 @@ class GitHubStarVerifyPlugin(Star):
                     f"[GitHub Star Verify] 自动同意已绑定用户 {uid} ({existing_scope_gh}) 加入群 {gid}"
                 )
             return
+
+        if not github_username:
+            await self._reject_join_request(
+                event.bot,
+                flag,
+                gid,
+                uid,
+                reason=_format_bound_missing_reason(global_bound_gh)
+                if global_bound_gh
+                else self.oauth_reject_invalid_reason,
+                notice_reason=f"请在入群申请中填写你已绑定的 GitHub 用户名（{global_bound_gh}）"
+                if global_bound_gh
+                else self.oauth_reject_invalid_reason,
+                pending_notice="待审核（未识别到有效 GitHub 用户名）",
+                raw_comment=comment,
+                log_msg=f"[GitHub Star Verify] 群 {gid} 用户 {uid} 入群申请未包含有效 GitHub ID（原文: {comment!r}）",
+            )
+            return
+
+        if policy.repo and self._is_repo_or_owner_name(github_username, policy.repo):
+            await self._reject_join_request(
+                event.bot,
+                flag,
+                gid,
+                uid,
+                reason="请填写你本人的 GitHub 用户名，不要填写仓库名或组织名",
+                raw_comment=github_username,
+                log_msg=f"[GitHub Star Verify] 拒绝群 {gid} 用户 {uid} 入群申请：填写了仓库名或组织名 ({github_username})",
+            )
+            return
+
+        if global_bound_gh and github_username.lower() != global_bound_gh.lower():
+            await self._reject_join_request(
+                event.bot,
+                flag,
+                gid,
+                uid,
+                reason=_format_bound_mismatch_reason(global_bound_gh),
+                notice_reason=f"该 QQ 已绑定 GitHub 账号 {global_bound_gh}，请填写一致的 GitHub 用户名",
+                github_username=github_username,
+                raw_comment=comment,
+                log_msg=f"[GitHub Star Verify] 拒绝群 {gid} 用户 {uid} 入群申请：QQ 已全局绑定 {global_bound_gh}，与填写的 {github_username} 不一致",
+            )
+            return
+
+        bound_qq = await self.github_manager.get_qq_for_github_id(github_username)
+        if bound_qq and bound_qq != uid:
+            await self._reject_join_request(
+                event.bot,
+                flag,
+                gid,
+                uid,
+                reason=self.oauth_reject_bound_reason,
+                github_username=github_username,
+                raw_comment=comment,
+                log_msg=f"[GitHub Star Verify] 拒绝群 {gid} 用户 {uid} 入群申请：GitHub ID {github_username} 已被 QQ {bound_qq} 绑定",
+            )
+            return
+
+        if not (global_bound_gh and global_bound_gh.lower() == github_username.lower()):
+            check_status, canonical_login = await self._check_github_user_exists(
+                github_username
+            )
+            if check_status == "not_found":
+                await self._reject_join_request(
+                    event.bot,
+                    flag,
+                    gid,
+                    uid,
+                    reason="GitHub 用户不存在，请检查拼写后重新申请",
+                    notice_reason=f"GitHub 用户 {github_username} 不存在，请检查拼写",
+                    github_username=github_username,
+                    raw_comment=comment,
+                    log_msg=f"[GitHub Star Verify] 拒绝群 {gid} 用户 {uid} 入群申请：GitHub 用户不存在 ({github_username})",
+                )
+                return
+            if check_status == "not_user":
+                await self._reject_join_request(
+                    event.bot,
+                    flag,
+                    gid,
+                    uid,
+                    reason="请填写个人 GitHub 用户名，勿填组织账号",
+                    notice_reason=f"{github_username} 为 GitHub 组织或非个人账号，无法完成 OAuth 登录",
+                    github_username=github_username,
+                    raw_comment=comment,
+                    log_msg=f"[GitHub Star Verify] 拒绝群 {gid} 用户 {uid} 入群申请：{github_username} 不是个人 GitHub 账号",
+                )
+                return
+            if check_status == "exists" and canonical_login:
+                github_username = canonical_login
 
         # Record expected GitHub ID and approve join request; star & identity check happen via OAuth after join.
         await self.github_manager.save_join_request(gid, uid, github_username)
@@ -886,6 +834,84 @@ class GitHubStarVerifyPlugin(Star):
             logger.info(
                 f"[GitHub Star Verify] 已记录群 {gid} 用户 {uid} 入群申请 GitHub ID: {github_username}（等待手动审批）"
             )
+
+    async def _reject_join_request(
+        self,
+        bot: Any,
+        flag: str,
+        gid: str,
+        uid: str,
+        *,
+        reason: str,
+        notice_reason: str | None = None,
+        pending_notice: str | None = None,
+        github_username: str = "",
+        raw_comment: str = "",
+        log_msg: str = "",
+    ):
+        display_reason = notice_reason or reason
+        if self.oauth_auto_reject_invalid_request:
+            await self._handle_add_request(bot, flag, approve=False, reason=reason)
+            outcome = "rejected"
+            result_text = f"已自动拒绝（{display_reason}）"
+        else:
+            outcome = "pending"
+            result_text = pending_notice or f"待审核（{display_reason}）"
+        self._schedule_join_request_notice(
+            bot=bot,
+            gid=gid,
+            uid=uid,
+            github_username=github_username,
+            raw_comment=raw_comment,
+            outcome=outcome,
+            result_text=result_text,
+            include_screenshot=False,
+        )
+        if log_msg:
+            logger.info(log_msg)
+
+    async def _check_github_user_exists(self, username: str) -> tuple[str, str | None]:
+        """Check whether username is an existing personal GitHub account."""
+        client = self.github_manager.http_client
+        headers = {
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "AstrBot-GitHub-Star-Verify",
+        }
+        if self.github_token:
+            headers["Authorization"] = f"Bearer {self.github_token}"
+
+        try:
+            resp = await client.get(
+                f"https://api.github.com/users/{username}",
+                headers=headers,
+                timeout=5.0,
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                login = str(data.get("login") or username)
+                account_type = str(data.get("type") or "").lower()
+                if account_type and account_type != "user":
+                    return "not_user", login
+                return "exists", login
+            if resp.status_code == 404:
+                return "not_found", None
+            if resp.status_code in (403, 429):
+                # REST API rate-limited; GitHub web HEAD avoids API quota.
+                head_resp = await client.head(
+                    f"https://github.com/{username}",
+                    headers={"User-Agent": "AstrBot-GitHub-Star-Verify"},
+                    follow_redirects=True,
+                    timeout=5.0,
+                )
+                if head_resp.status_code == 200:
+                    return "exists", username
+                if head_resp.status_code == 404:
+                    return "not_found", None
+        except Exception as e:
+            logger.warning(
+                f"[GitHub Star Verify] 校验 GitHub 用户 {username} 失败，按未知放行: {e}"
+            )
+        return "unknown", None
 
     def _should_send_join_notice(self, gid: str, uid: str, outcome: str) -> bool:
         """Throttle repeated join request notices for the same user to avoid group spam."""

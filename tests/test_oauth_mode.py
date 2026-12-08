@@ -198,6 +198,10 @@ def make_plugin(
         group_repo_map=plugin.group_repo_map,
         db_path=tmp_path / "test_stars.db",
     )
+    # Keep existing unit tests offline and deterministic; dedicated test exercises real HTTP check.
+    plugin._check_github_user_exists = AsyncMock(
+        side_effect=lambda u: ("exists", u)
+    )
     return plugin
 
 
@@ -1289,3 +1293,78 @@ async def test_user_bindings_migration_and_db_constraints(tmp_path: Path):
             )
 
     await mgr.close()
+
+
+@pytest.mark.asyncio
+async def test_join_request_rejects_nonexistent_and_org_github_accounts(tmp_path: Path):
+    import httpx
+
+    bot_api = FakeBotAPI()
+    plugin = make_plugin(tmp_path, bot_api, mode="oauth")
+    plugin._check_github_user_exists = (
+        GitHubStarVerifyPlugin._check_github_user_exists.__get__(
+            plugin, GitHubStarVerifyPlugin
+        )
+    )
+
+    api_responses = {
+        "no-such-user-404": httpx.Response(404),
+        "some-org-acct": httpx.Response(
+            200, json={"login": "Some-Org-Acct", "type": "Organization"}
+        ),
+        "realuser": httpx.Response(200, json={"login": "RealUser", "type": "User"}),
+        "rl-missing": httpx.Response(403),
+        "rl-exists": httpx.Response(403),
+    }
+    head_status = {"rl-missing": 404, "rl-exists": 200}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        slug = request.url.path.rsplit("/", 1)[-1]
+        if request.method == "HEAD" and request.url.host == "github.com":
+            return httpx.Response(head_status.get(slug, 503))
+        return api_responses.get(slug, httpx.Response(503))
+
+    await plugin.github_manager.http_client.aclose()
+    plugin.github_manager.http_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(handler)
+    )
+    await plugin.github_manager.init_database()
+
+    async def submit(user_id: int, flag: str, comment: str) -> dict:
+        await plugin.handle_event(
+            FakeEvent(
+                {
+                    "post_type": "request",
+                    "request_type": "group",
+                    "sub_type": "add",
+                    "group_id": 123456,
+                    "user_id": user_id,
+                    "flag": flag,
+                    "comment": comment,
+                },
+                bot_api,
+            )
+        )
+        return next(
+            c[1]
+            for c in bot_api.calls
+            if c[0] == "set_group_add_request" and c[1]["flag"] == flag
+        )
+
+    res_404 = await submit(91001, "flag-404", "no-such-user-404")
+    assert res_404["approve"] is False and "不存在" in res_404["reason"]
+    assert await plugin.github_manager.consume_join_request("123456", "91001") is None
+
+    res_org = await submit(91002, "flag-org", "some-org-acct")
+    assert res_org["approve"] is False and "组织" in res_org["reason"]
+
+    assert (await submit(91003, "flag-rl-404", "rl-missing"))["approve"] is False
+    assert (await submit(91004, "flag-rl-ok", "rl-exists"))["approve"] is True
+
+    assert (await submit(91005, "flag-real", "realuser"))["approve"] is True
+    assert (
+        await plugin.github_manager.consume_join_request("123456", "91005")
+        == "RealUser"
+    )
+
+    await plugin.terminate()
