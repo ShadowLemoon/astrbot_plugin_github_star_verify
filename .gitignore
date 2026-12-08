@@ -1,1 +1,7 @@
 *.pyc
+__pycache__/
+.pytest_cache/
+.pai/
+oauth_worker/wrangler.toml
+oauth_worker/.wrangler/
+oauth_worker/node_modules/
