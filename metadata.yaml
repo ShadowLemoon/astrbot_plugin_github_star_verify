@@ -1,6 +1,6 @@
 name: github_star_verify
 display_name: GitHub Star 验证插件
 author: Qian23333
-version: v3.0.0
+version: v3.0.1
 description: "[aiocqhttp]使用 GitHub 仓库的 Star 状态作为入群验证条件，支持 @验证模式 与 Cloudflare Worker OAuth 实名验证+禁言解禁模式。"
 repo: https://github.com/ShadowLemoon/astrbot_plugin_github_star_verify
