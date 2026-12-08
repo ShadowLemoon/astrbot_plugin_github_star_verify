@@ -1,23 +1,31 @@
+import asyncio
+import sqlite3
+import time
+from pathlib import Path
+from typing import Any
+
 import aiosqlite
 import httpx
-import asyncio
-import time
-import os
-from typing import List, Optional, Dict
+
 from astrbot.api import logger
 from astrbot.api.star import StarTools
 
-# 数据库文件路径
-DB_PATH = str(StarTools.get_data_dir("github_star_verify") / "github_stars.db")
+# Default SQLite database path inside plugin data directory.
+DB_PATH: Path = StarTools.get_data_dir("github_star_verify") / "github_stars.db"
 
 
-async def init_database():
-    """初始化数据库表结构"""
-    # 确保数据库目录存在
-    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+def _is_real_repo(repo: str) -> bool:
+    """Return True if repo is a real 'owner/repo' string (not empty or synthetic 'group:*')."""
+    r = (repo or "").strip()
+    return bool(r) and not r.startswith("group:") and "/" in r
 
-    async with aiosqlite.connect(DB_PATH) as conn:
-        # 创建GitHub Star用户表，使用复合主键
+
+async def init_database(db_path: Path | None = None):
+    """Initialize SQLite tables for stars, join requests, and OAuth sessions."""
+    target_db = Path(db_path) if db_path is not None else DB_PATH
+    target_db.parent.mkdir(parents=True, exist_ok=True)
+
+    async with aiosqlite.connect(target_db) as conn:
         await conn.execute("""
             CREATE TABLE IF NOT EXISTS github_stars (
                 github_id TEXT NOT NULL,
@@ -29,34 +37,121 @@ async def init_database():
             )
         """)
 
-        # 创建索引（主键字段会自动创建索引，这里只需要为其他字段创建）
         await conn.execute("""
             CREATE INDEX IF NOT EXISTS idx_github_stars_qq_id ON github_stars(qq_id)
         """)
         await conn.execute("""
             CREATE INDEX IF NOT EXISTS idx_github_stars_repo ON github_stars(repo)
         """)
+        await conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_github_stars_repo_lower_id
+            ON github_stars(repo, LOWER(github_id))
+        """)
+
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS join_requests (
+                group_id TEXT NOT NULL,
+                qq_id TEXT NOT NULL,
+                github_id TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (group_id, qq_id)
+            )
+        """)
+
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS oauth_sessions (
+                sid TEXT PRIMARY KEY,
+                qq_id TEXT NOT NULL,
+                group_id TEXT NOT NULL,
+                repo TEXT NOT NULL,
+                expected_github_id TEXT NOT NULL DEFAULT '',
+                nickname TEXT NOT NULL DEFAULT '',
+                platform_id TEXT NOT NULL DEFAULT '',
+                is_join_verify INTEGER NOT NULL DEFAULT 1,
+                expires_at INTEGER NOT NULL,
+                created_at INTEGER NOT NULL
+            )
+        """)
+        await conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_oauth_sessions_group_qq
+            ON oauth_sessions(group_id, qq_id)
+        """)
+
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS group_settings (
+                group_id TEXT PRIMARY KEY,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                require_star INTEGER NOT NULL DEFAULT 1,
+                repo TEXT NOT NULL DEFAULT '',
+                updated_at INTEGER NOT NULL
+            )
+        """)
+
+        # Seamlessly migrate older group_settings tables that lacked enabled/repo columns.
+        async with conn.execute("PRAGMA table_info(group_settings)") as cursor:
+            existing_cols = {row[1] for row in await cursor.fetchall()}
+        if "enabled" not in existing_cols:
+            await conn.execute(
+                "ALTER TABLE group_settings ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1"
+            )
+        if "repo" not in existing_cols:
+            await conn.execute(
+                "ALTER TABLE group_settings ADD COLUMN repo TEXT NOT NULL DEFAULT ''"
+            )
+
+        # Normalized 1-to-1 global QQ <-> GitHub identity binding table.
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS user_bindings (
+                qq_id TEXT PRIMARY KEY,
+                github_id TEXT NOT NULL,
+                github_id_lower TEXT NOT NULL UNIQUE,
+                verified_via TEXT NOT NULL DEFAULT 'legacy',
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            )
+        """)
+
+        # Idempotent migration from legacy github_stars.qq_id rows into user_bindings.
+        await conn.execute("""
+            INSERT OR IGNORE INTO user_bindings (
+                qq_id, github_id, github_id_lower, verified_via, created_at, updated_at
+            )
+            SELECT qq_id, github_id, LOWER(github_id), 'legacy', created_at, updated_at
+            FROM github_stars
+            WHERE qq_id IS NOT NULL AND TRIM(qq_id) != ''
+            ORDER BY updated_at DESC
+        """)
+
+        # Remove synthetic group:* rows from github_stars now that identity lives in user_bindings.
+        await conn.execute("DELETE FROM github_stars WHERE repo LIKE 'group:%'")
 
         await conn.commit()
 
-    logger.info(f"[GitHub Star Verify] 数据库初始化完成: {DB_PATH}")
+    logger.info(f"[GitHub Star Verify] 数据库初始化完成: {target_db}")
 
 
 class GitHubStarManager:
-    """单仓库GitHub Star管理器"""
+    """Single-repository GitHub Star manager."""
 
     def __init__(
         self,
         github_token: str,
         github_repo: str,
         http_client: httpx.AsyncClient,
+        db_path: Path | None = None,
     ):
         self.github_token = github_token
         self.github_repo = github_repo
         self.http_client = http_client
+        self.db_path = Path(db_path) if db_path is not None else DB_PATH
 
-    async def fetch_stargazers(self) -> List[str]:
-        """获取仓库的所有Star用户"""
+    async def fetch_stargazers(self) -> list[str]:
+        """Fetch all stargazers of the repository."""
+        if not self.github_token:
+            logger.error(
+                "[GitHub Star Verify] 缺少 GitHub token 配置，无法拉取 Star 列表"
+            )
+            return []
         stargazers = []
         page = 1
         per_page = 100
@@ -69,7 +164,9 @@ class GitHubStarManager:
             "User-Agent": "AstrBot-GitHub-Verification",
         }
 
-        logger.info(f"[GitHub Star Verify] 开始获取仓库 {self.github_repo} 的Star用户...")
+        logger.info(
+            f"[GitHub Star Verify] 开始获取仓库 {self.github_repo} 的Star用户..."
+        )
 
         while True:
             url = f"https://api.github.com/repos/{self.github_repo}/stargazers"
@@ -180,7 +277,12 @@ class GitHubStarManager:
                 return stargazers
 
     async def check_user_starred_directly(self, github_username: str) -> bool:
-        """直接通过GitHub API检查用户是否Star了仓库"""
+        """Directly check whether a user starred the repository via GitHub API."""
+        if not self.github_token:
+            logger.error(
+                "[GitHub Star Verify] 缺少 GitHub token 配置，无法调用 GitHub API 校验 Star"
+            )
+            return False
         headers = {
             "Authorization": f"token {self.github_token}",
             "Accept": "application/vnd.github.star+json",  # 包含时间戳
@@ -192,7 +294,9 @@ class GitHubStarManager:
             url = f"https://api.github.com/users/{github_username}/starred"
             params = {"per_page": 100}
 
-            logger.info(f"[GitHub Star Verify] 开始检查用户 {github_username} 的Star列表")
+            logger.info(
+                f"[GitHub Star Verify] 开始检查用户 {github_username} 的Star列表"
+            )
 
             page = 1
             user_starred = False
@@ -239,7 +343,9 @@ class GitHubStarManager:
                         break
 
                 elif response.status_code == 401:
-                    logger.error(f"[GitHub Star Verify] 认证失败: {response.text[:500]}")
+                    logger.error(
+                        f"[GitHub Star Verify] 认证失败: {response.text[:500]}"
+                    )
                     return False
                 elif response.status_code == 403:
                     logger.warning(
@@ -271,43 +377,63 @@ class GitHubStarManager:
             return False
 
     async def record_stargazer(self, github_username: str) -> bool:
-        """将找到的Star用户保存到数据库"""
+        """Save or update a stargazer record in SQLite (case-insensitive on github_id)."""
         try:
             current_time = int(time.time())
-            async with aiosqlite.connect(DB_PATH) as conn:
-                # 使用 UPSERT：若(github_id, repo)已存在，仅更新updated_at，保留既有的qq_id与created_at
-                await conn.execute(
+            async with aiosqlite.connect(self.db_path) as conn:
+                async with conn.execute(
                     """
-                    INSERT INTO github_stars (github_id, repo, created_at, updated_at)
-                    VALUES (?, ?, ?, ?)
-                    ON CONFLICT(github_id, repo) DO UPDATE SET
-                        updated_at = excluded.updated_at
+                    SELECT github_id FROM github_stars
+                    WHERE LOWER(github_id) = LOWER(?) AND repo = ?
                     """,
-                    (github_username, self.github_repo, current_time, current_time),
-                )
+                    (github_username, self.github_repo),
+                ) as cursor:
+                    existing = await cursor.fetchone()
+
+                if existing:
+                    await conn.execute(
+                        """
+                        UPDATE github_stars
+                        SET updated_at = ?
+                        WHERE github_id = ? AND repo = ?
+                        """,
+                        (current_time, existing[0], self.github_repo),
+                    )
+                else:
+                    await conn.execute(
+                        """
+                        INSERT INTO github_stars (github_id, repo, created_at, updated_at)
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        (github_username, self.github_repo, current_time, current_time),
+                    )
                 await conn.commit()
-                logger.info(f"[GitHub Star Verify] 已将用户 {github_username} 保存到数据库")
+                logger.info(
+                    f"[GitHub Star Verify] 已将用户 {github_username} 保存到数据库"
+                )
                 return True
         except Exception as e:
             logger.warning(f"[GitHub Star Verify] 保存用户到数据库失败: {e}")
             return False
 
-    async def sync_stargazers(self, stargazers: List[str]):
-        """同步Star用户到数据库"""
+    async def sync_stargazers(self, stargazers: list[str]):
+        """Sync fetched stargazers into SQLite."""
         current_time = int(time.time())
 
         try:
-            async with aiosqlite.connect(DB_PATH) as conn:
-                # 获取数据库中现有的GitHub用户（针对当前仓库）
+            async with aiosqlite.connect(self.db_path) as conn:
                 async with conn.execute(
                     "SELECT github_id FROM github_stars WHERE repo = ?",
                     (self.github_repo,),
                 ) as cursor:
                     rows = await cursor.fetchall()
-                    existing_users = {row[0] for row in rows}
+                    existing_lower = {row[0].lower() for row in rows}
 
-                # 添加新的Star用户
-                new_users = set(stargazers) - existing_users
+                new_users = [
+                    github_id
+                    for github_id in dict.fromkeys(stargazers)
+                    if github_id.lower() not in existing_lower
+                ]
                 for github_id in new_users:
                     await conn.execute(
                         """
@@ -326,11 +452,11 @@ class GitHubStarManager:
             logger.error(f"[GitHub Star Verify] 同步数据失败: {e}")
 
     async def is_stargazer_for_repo(self, github_id: str, repo: str) -> bool:
-        """检查用户是否为指定仓库的Star用户"""
+        """Check whether github_id is recorded as a stargazer of repo (case-insensitive)."""
         try:
-            async with aiosqlite.connect(DB_PATH) as conn:
+            async with aiosqlite.connect(self.db_path) as conn:
                 async with conn.execute(
-                    "SELECT 1 FROM github_stars WHERE github_id = ? AND repo = ?",
+                    "SELECT 1 FROM github_stars WHERE LOWER(github_id) = LOWER(?) AND repo = ?",
                     (github_id, repo),
                 ) as cursor:
                     result = await cursor.fetchone()
@@ -339,29 +465,26 @@ class GitHubStarManager:
             logger.error(f"[GitHub Star Verify] 检查Star状态失败: {e}")
             return False
 
-    async def is_github_id_bound_to_repo(
-        self, github_id: str, repo: str
-    ) -> Optional[str]:
-        """检查GitHub ID是否已被绑定到指定仓库，返回绑定的QQ号"""
-        try:
-            async with aiosqlite.connect(DB_PATH) as conn:
-                async with conn.execute(
-                    "SELECT qq_id FROM github_stars WHERE github_id = ? AND repo = ? AND qq_id IS NOT NULL",
-                    (github_id, repo),
-                ) as cursor:
-                    result = await cursor.fetchone()
-                    return result[0] if result else None
-        except Exception as e:
-            logger.error(f"[GitHub Star Verify] 检查绑定状态失败: {e}")
-            return None
+    async def is_github_id_bound_to_repo(self, github_id: str, repo: str) -> str | None:
+        """Return the QQ ID globally bound to github_id (case-insensitive), if any."""
+        return await self.get_qq_for_github_id(github_id)
 
-    async def is_qq_bound_to_repo(self, qq_id: str, repo: str) -> Optional[str]:
-        """检查QQ号是否已绑定到指定仓库的GitHub ID，返回绑定的GitHub ID"""
+    async def is_qq_bound_to_repo(self, qq_id: str, repo: str) -> str | None:
+        """Return the GitHub ID bound to qq_id for repo (or globally if repo is not a real owner/repo)."""
+        if not _is_real_repo(repo):
+            return await self.get_github_id_for_qq(qq_id)
         try:
-            async with aiosqlite.connect(DB_PATH) as conn:
+            async with aiosqlite.connect(self.db_path) as conn:
                 async with conn.execute(
-                    "SELECT github_id FROM github_stars WHERE qq_id = ? AND repo = ?",
-                    (qq_id, repo),
+                    """
+                    SELECT u.github_id
+                    FROM user_bindings u
+                    INNER JOIN github_stars s
+                        ON LOWER(s.github_id) = u.github_id_lower
+                    WHERE u.qq_id = ? AND s.repo = ?
+                    LIMIT 1
+                    """,
+                    (str(qq_id), repo),
                 ) as cursor:
                     result = await cursor.fetchone()
                     return result[0] if result else None
@@ -369,81 +492,271 @@ class GitHubStarManager:
             logger.error(f"[GitHub Star Verify] 检查QQ绑定状态失败: {e}")
             return None
 
+    async def get_github_id_for_qq(self, qq_id: str) -> str | None:
+        """Return the GitHub ID globally bound to qq_id, if any."""
+        try:
+            async with aiosqlite.connect(self.db_path) as conn:
+                async with conn.execute(
+                    "SELECT github_id FROM user_bindings WHERE qq_id = ?",
+                    (str(qq_id),),
+                ) as cursor:
+                    row = await cursor.fetchone()
+                    return row[0] if row else None
+        except Exception as e:
+            logger.error(f"[GitHub Star Verify] 查询 QQ 全局绑定状态失败: {e}")
+            return None
+
+    async def get_binding_info_for_qq(self, qq_id: str) -> dict[str, Any] | None:
+        """Return full global binding record for qq_id, if any."""
+        try:
+            async with aiosqlite.connect(self.db_path) as conn:
+                async with conn.execute(
+                    """
+                    SELECT qq_id, github_id, verified_via, created_at, updated_at
+                    FROM user_bindings
+                    WHERE qq_id = ?
+                    """,
+                    (str(qq_id),),
+                ) as cursor:
+                    row = await cursor.fetchone()
+                    if not row:
+                        return None
+                    return {
+                        "qq_id": row[0],
+                        "github_id": row[1],
+                        "verified_via": row[2],
+                        "created_at": row[3],
+                        "updated_at": row[4],
+                    }
+        except Exception as e:
+            logger.error(f"[GitHub Star Verify] 查询 QQ 绑定详情失败: {e}")
+            return None
+
+    async def get_qq_for_github_id(self, github_id: str) -> str | None:
+        """Return the QQ ID globally bound to github_id (case-insensitive), if any."""
+        try:
+            async with aiosqlite.connect(self.db_path) as conn:
+                async with conn.execute(
+                    "SELECT qq_id FROM user_bindings WHERE github_id_lower = LOWER(?)",
+                    (github_id,),
+                ) as cursor:
+                    row = await cursor.fetchone()
+                    return row[0] if row else None
+        except Exception as e:
+            logger.error(f"[GitHub Star Verify] 查询 GitHub 全局绑定状态失败: {e}")
+            return None
+
+    async def _upsert_user_binding_conn(
+        self,
+        conn: aiosqlite.Connection,
+        github_id: str,
+        qq_id: str,
+        verified_via: str,
+        current_time: int,
+    ) -> tuple[bool, str]:
+        """Atomically enforce and upsert 1-to-1 binding in user_bindings within an open connection."""
+        qq_str = str(qq_id)
+        gh_lower = github_id.lower()
+
+        async with conn.execute(
+            "SELECT github_id, verified_via FROM user_bindings WHERE qq_id = ?",
+            (qq_str,),
+        ) as cursor:
+            qq_row = await cursor.fetchone()
+        if qq_row and qq_row[0].lower() != gh_lower:
+            return False, "already_bound_qq"
+
+        async with conn.execute(
+            "SELECT qq_id FROM user_bindings WHERE github_id_lower = ?",
+            (gh_lower,),
+        ) as cursor:
+            gh_row = await cursor.fetchone()
+        if gh_row and str(gh_row[0]) != qq_str:
+            return False, "already_bound_github"
+
+        if qq_row:
+            existing_via = qq_row[1] or "legacy"
+            # Preserve or upgrade to 'oauth' once verified via OAuth.
+            next_via = (
+                "oauth" if "oauth" in (existing_via, verified_via) else verified_via
+            )
+            await conn.execute(
+                """
+                UPDATE user_bindings
+                SET github_id = ?, verified_via = ?, updated_at = ?
+                WHERE qq_id = ?
+                """,
+                (github_id, next_via, current_time, qq_str),
+            )
+            return True, "ok"
+
+        try:
+            await conn.execute(
+                """
+                INSERT INTO user_bindings (
+                    qq_id, github_id, github_id_lower, verified_via, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (qq_str, github_id, gh_lower, verified_via, current_time, current_time),
+            )
+            return True, "ok"
+        except sqlite3.IntegrityError:
+            return False, "conflict"
+
     async def bind_github_qq_to_repo(
-        self, github_id: str, qq_id: str, repo: str
+        self, github_id: str, qq_id: str, repo: str, verified_via: str = "at"
     ) -> bool:
-        """绑定GitHub ID和QQ号到指定仓库"""
+        """Bind an existing stargazer github_id and qq_id for repo (enforcing DB-level global 1-to-1)."""
         current_time = int(time.time())
 
         try:
-            # 先检查QQ号是否已经绑定了其他GitHub ID（在同一个仓库）
-            existing_github = await self.is_qq_bound_to_repo(qq_id, repo)
-            if existing_github and existing_github != github_id:
-                logger.warning(
-                    f"[GitHub Star Verify] QQ号 {qq_id} 已绑定GitHub用户 {existing_github} 在仓库 {repo}"
-                )
-                return False
+            async with aiosqlite.connect(self.db_path) as conn:
+                stored_github_id = github_id
+                if _is_real_repo(repo):
+                    async with conn.execute(
+                        """
+                        SELECT github_id FROM github_stars
+                        WHERE LOWER(github_id) = LOWER(?) AND repo = ?
+                        """,
+                        (github_id, repo),
+                    ) as cursor:
+                        row = await cursor.fetchone()
 
-            async with aiosqlite.connect(DB_PATH) as conn:
-                # 更新绑定关系
-                cursor = await conn.execute(
-                    """
-                    UPDATE github_stars
-                    SET qq_id = ?, updated_at = ?
-                    WHERE github_id = ? AND repo = ?
-                """,
-                    (qq_id, current_time, github_id, repo),
+                    if not row:
+                        logger.warning(
+                            f"[GitHub Star Verify] 绑定失败: GitHub用户 {github_id} 不存在于仓库 {repo}"
+                        )
+                        return False
+                    stored_github_id = row[0]
+
+                ok, reason = await self._upsert_user_binding_conn(
+                    conn, stored_github_id, str(qq_id), verified_via, current_time
                 )
+                if not ok:
+                    logger.warning(
+                        f"[GitHub Star Verify] 全局绑定冲突 ({reason}): GitHub={stored_github_id}, QQ={qq_id}"
+                    )
+                    return False
+
+                if _is_real_repo(repo):
+                    await conn.execute(
+                        """
+                        UPDATE github_stars
+                        SET qq_id = ?, updated_at = ?
+                        WHERE github_id = ? AND repo = ?
+                        """,
+                        (str(qq_id), current_time, stored_github_id, repo),
+                    )
 
                 await conn.commit()
-                success = cursor.rowcount > 0
-
-                if success:
-                    logger.info(
-                        f"[GitHub Star Verify] 成功绑定: GitHub用户 {github_id} <-> QQ号 {qq_id} 在仓库 {repo}"
-                    )
-                else:
-                    logger.warning(
-                        f"[GitHub Star Verify] 绑定失败: GitHub用户 {github_id} 不存在于仓库 {repo}"
-                    )
-
-                return success
+                logger.info(
+                    f"[GitHub Star Verify] 成功绑定: GitHub用户 {stored_github_id} <-> QQ号 {qq_id}（repo={repo or 'identity_only'}）"
+                )
+                return True
 
         except Exception as e:
             logger.error(f"[GitHub Star Verify] 绑定失败: {e}")
             return False
 
-    async def unbind_qq_from_repo(self, qq_id: str, repo: str) -> bool:
-        """从指定仓库解绑QQ号"""
+    async def bind_verified_github_qq_to_repo(
+        self,
+        github_id: str,
+        qq_id: str,
+        repo: str = "",
+        verified_via: str = "oauth",
+    ) -> tuple[bool, str]:
+        """Atomically bind github_id <-> qq_id in user_bindings and record repo Star if repo is real."""
         current_time = int(time.time())
-
         try:
-            async with aiosqlite.connect(DB_PATH) as conn:
-                cursor = await conn.execute(
+            async with aiosqlite.connect(self.db_path) as conn:
+                ok, reason = await self._upsert_user_binding_conn(
+                    conn, github_id, str(qq_id), verified_via, current_time
+                )
+                if not ok:
+                    return False, reason
+
+                if _is_real_repo(repo):
+                    async with conn.execute(
+                        """
+                        SELECT github_id FROM github_stars
+                        WHERE LOWER(github_id) = LOWER(?) AND repo = ?
+                        """,
+                        (github_id, repo),
+                    ) as cursor:
+                        gh_row = await cursor.fetchone()
+
+                    if gh_row:
+                        await conn.execute(
+                            """
+                            UPDATE github_stars
+                            SET qq_id = ?, updated_at = ?
+                            WHERE github_id = ? AND repo = ?
+                            """,
+                            (str(qq_id), current_time, gh_row[0], repo),
+                        )
+                    else:
+                        await conn.execute(
+                            """
+                            INSERT INTO github_stars (github_id, repo, qq_id, created_at, updated_at)
+                            VALUES (?, ?, ?, ?, ?)
+                            """,
+                            (github_id, repo, str(qq_id), current_time, current_time),
+                        )
+
+                await conn.commit()
+                logger.info(
+                    f"[GitHub Star Verify] 验证绑定成功 ({verified_via}): GitHub用户 {github_id} <-> QQ号 {qq_id}（repo={repo or 'identity_only'}）"
+                )
+                return True, "ok"
+        except Exception as e:
+            logger.error(f"[GitHub Star Verify] 验证绑定失败: {e}")
+            return False, "error"
+
+    async def unbind_qq_globally(self, qq_id: str) -> str | None:
+        """Unbind qq_id from user_bindings and clear legacy github_stars.qq_id, returning the unbound GitHub ID."""
+        current_time = int(time.time())
+        qq_str = str(qq_id)
+        try:
+            async with aiosqlite.connect(self.db_path) as conn:
+                async with conn.execute(
+                    "SELECT github_id FROM user_bindings WHERE qq_id = ?",
+                    (qq_str,),
+                ) as cursor:
+                    row = await cursor.fetchone()
+                unbound_gh = row[0] if row else None
+
+                await conn.execute(
+                    "DELETE FROM user_bindings WHERE qq_id = ?",
+                    (qq_str,),
+                )
+                await conn.execute(
                     """
                     UPDATE github_stars
                     SET qq_id = NULL, updated_at = ?
-                    WHERE qq_id = ? AND repo = ?
-                """,
-                    (current_time, qq_id, repo),
+                    WHERE qq_id = ?
+                    """,
+                    (current_time, qq_str),
                 )
-
                 await conn.commit()
-                success = cursor.rowcount > 0
 
-                if success:
-                    logger.info(f"[GitHub Star Verify] 成功解绑QQ号: {qq_id} 从仓库 {repo}")
-
-                return success
-
+                if unbound_gh:
+                    logger.info(
+                        f"[GitHub Star Verify] 已全局解绑QQ号 {qq_str} <-> GitHub用户 {unbound_gh}"
+                    )
+                return unbound_gh
         except Exception as e:
-            logger.error(f"[GitHub Star Verify] 解绑失败: {e}")
-            return False
+            logger.error(f"[GitHub Star Verify] 全局解绑失败: {e}")
+            return None
+
+    async def unbind_qq_from_repo(self, qq_id: str, repo: str) -> bool:
+        """Unbind qq_id globally (kept for backward compatibility)."""
+        return bool(await self.unbind_qq_globally(qq_id))
 
     async def get_stars_count_for_repo(self, repo: str) -> int:
-        """获取指定仓库的Star用户总数"""
+        """Get total recorded stargazers for repo."""
         try:
-            async with aiosqlite.connect(DB_PATH) as conn:
+            async with aiosqlite.connect(self.db_path) as conn:
                 async with conn.execute(
                     "SELECT COUNT(*) FROM github_stars WHERE repo = ?", (repo,)
                 ) as cursor:
@@ -454,11 +767,19 @@ class GitHubStarManager:
             return 0
 
     async def get_bound_count_for_repo(self, repo: str) -> int:
-        """获取指定仓库已绑定QQ号的用户数量"""
+        """Get count of globally bound QQ users who starred repo."""
+        if not _is_real_repo(repo):
+            return await self.get_total_bound_count()
         try:
-            async with aiosqlite.connect(DB_PATH) as conn:
+            async with aiosqlite.connect(self.db_path) as conn:
                 async with conn.execute(
-                    "SELECT COUNT(*) FROM github_stars WHERE qq_id IS NOT NULL AND repo = ?",
+                    """
+                    SELECT COUNT(DISTINCT u.qq_id)
+                    FROM user_bindings u
+                    INNER JOIN github_stars s
+                        ON LOWER(s.github_id) = u.github_id_lower
+                    WHERE s.repo = ?
+                    """,
                     (repo,),
                 ) as cursor:
                     result = await cursor.fetchone()
@@ -467,36 +788,55 @@ class GitHubStarManager:
             logger.error(f"[GitHub Star Verify] 获取绑定用户数量失败: {e}")
             return 0
 
+    async def get_total_bound_count(self) -> int:
+        """Get total globally bound QQ users in user_bindings."""
+        try:
+            async with aiosqlite.connect(self.db_path) as conn:
+                async with conn.execute("SELECT COUNT(*) FROM user_bindings") as cursor:
+                    result = await cursor.fetchone()
+                    return result[0] if result else 0
+        except Exception as e:
+            logger.error(f"[GitHub Star Verify] 获取全局绑定用户数量失败: {e}")
+            return 0
+
     def __str__(self):
-        return f"GitHubStarManager(repo={self.github_repo}, db={DB_PATH})"
+        return f"GitHubStarManager(repo={self.github_repo}, db={self.db_path})"
 
 
 class MultiRepoGitHubStarManager:
-    """多仓库GitHub Star管理器"""
+    """Multi-repository GitHub Star manager."""
 
-    def __init__(self, github_token: str, default_repo: str, group_repo_map: Dict[str, str]):
+    def __init__(
+        self,
+        github_token: str,
+        default_repo: str,
+        group_repo_map: dict[str, str],
+        db_path: Path | None = None,
+    ):
         self.github_token = github_token
         self.default_repo = default_repo
         self.group_repo_map = group_repo_map or {}
+        self.db_path = Path(db_path) if db_path is not None else DB_PATH
         self.http_client = httpx.AsyncClient(timeout=30.0)
-        self._managers_cache: Dict[str, GitHubStarManager] = {}
+        self._managers_cache: dict[str, GitHubStarManager] = {}
 
     async def init_database(self):
-        """初始化数据库 - 桥接方法"""
-        await init_database()
+        """Initialize SQLite schema."""
+        await init_database(self.db_path)
 
     def get_manager_for_repo(self, repo: str) -> GitHubStarManager:
-        """获取指定仓库的管理器实例"""
+        """Get or create a single-repo manager instance."""
         if repo not in self._managers_cache:
             self._managers_cache[repo] = GitHubStarManager(
                 github_token=self.github_token,
                 github_repo=repo,
                 http_client=self.http_client,
+                db_path=self.db_path,
             )
         return self._managers_cache[repo]
 
-    def get_repo_for_group(self, group_id: str) -> Optional[str]:
-        """根据群组ID获取对应的仓库"""
+    def get_repo_for_group(self, group_id: str) -> str | None:
+        """Get the configured repository for a group."""
         repo = self.group_repo_map.get(group_id)
         if repo:
             return repo
@@ -506,7 +846,12 @@ class MultiRepoGitHubStarManager:
             return None
 
     async def sync_stargazers_for_repo(self, repo: str) -> bool:
-        """同步指定仓库的Star用户"""
+        """Sync stargazers for a repository."""
+        if not self.github_token:
+            logger.error(
+                "[GitHub Star Verify] 缺少 GitHub token 配置，无法同步 Star 用户"
+            )
+            return False
         try:
             manager = self.get_manager_for_repo(repo)
             stargazers = await manager.fetch_stargazers()
@@ -526,84 +871,388 @@ class MultiRepoGitHubStarManager:
             logger.error(f"[GitHub Star Verify] 同步仓库 {repo} 的Star用户失败: {e}")
             return False
 
-    async def sync_all_repos(self) -> Dict[str, bool]:
-        """同步所有配置的仓库"""
+    async def sync_all_repos(self) -> dict[str, bool]:
+        """Sync all configured repositories."""
         results = {}
 
-        # 同步默认仓库（如果配置了）
         if self.default_repo:
-            results[self.default_repo] = await self.sync_stargazers_for_repo(self.default_repo)
+            results[self.default_repo] = await self.sync_stargazers_for_repo(
+                self.default_repo
+            )
 
-        # 同步所有群组配置的仓库
         unique_repos = set(self.group_repo_map.values())
         for repo in unique_repos:
-            if repo and repo != self.default_repo:  # 避免重复同步
+            if repo and repo != self.default_repo:
                 results[repo] = await self.sync_stargazers_for_repo(repo)
 
         return results
 
-    async def check_user_starred_directly(self, github_username: str, repo: str) -> bool:
-        """直接通过GitHub API检查用户是否Star了指定仓库"""
+    async def check_user_starred_directly(
+        self, github_username: str, repo: str
+    ) -> bool:
+        """Directly check whether a user starred repo via GitHub API."""
         manager = self.get_manager_for_repo(repo)
         return await manager.check_user_starred_directly(github_username)
 
     async def record_stargazer(self, github_username: str, repo: str) -> bool:
-        """记录Star用户到数据库"""
+        """Record a stargazer in SQLite."""
         manager = self.get_manager_for_repo(repo)
         return await manager.record_stargazer(github_username)
 
     async def is_stargazer(self, github_id: str, repo: str) -> bool:
-        """检查用户是否为指定仓库的Star用户"""
+        """Check whether github_id is a stargazer of repo."""
         manager = self.get_manager_for_repo(repo)
         return await manager.is_stargazer_for_repo(github_id, repo)
 
-    async def is_github_id_bound_to_repo(self, github_id: str, repo: str) -> Optional[str]:
-        """检查GitHub ID是否已被绑定到指定仓库，返回绑定的QQ号"""
+    async def is_github_id_bound_to_repo(self, github_id: str, repo: str) -> str | None:
+        """Return the QQ ID bound to github_id for repo, if any."""
         manager = self.get_manager_for_repo(repo)
         return await manager.is_github_id_bound_to_repo(github_id, repo)
 
-    async def is_qq_bound_to_repo(self, qq_id: str, repo: str) -> Optional[str]:
-        """检查QQ号是否已绑定到指定仓库的GitHub ID，返回绑定的GitHub ID"""
+    async def is_qq_bound_to_repo(self, qq_id: str, repo: str) -> str | None:
+        """Return the GitHub ID bound to qq_id for repo, if any."""
         manager = self.get_manager_for_repo(repo)
         return await manager.is_qq_bound_to_repo(qq_id, repo)
 
-    async def bind_github_qq_to_repo(self, github_id: str, qq_id: str, repo: str) -> bool:
-        """绑定GitHub ID和QQ号到指定仓库"""
+    async def get_github_id_for_qq(self, qq_id: str) -> str | None:
+        """Return the GitHub ID globally bound to qq_id."""
+        manager = self.get_manager_for_repo(self.default_repo or "__global__")
+        return await manager.get_github_id_for_qq(qq_id)
+
+    async def get_binding_info_for_qq(self, qq_id: str) -> dict[str, Any] | None:
+        """Return full global binding info for qq_id."""
+        manager = self.get_manager_for_repo(self.default_repo or "__global__")
+        return await manager.get_binding_info_for_qq(qq_id)
+
+    async def get_qq_for_github_id(self, github_id: str) -> str | None:
+        """Return the QQ ID globally bound to github_id."""
+        manager = self.get_manager_for_repo(self.default_repo or "__global__")
+        return await manager.get_qq_for_github_id(github_id)
+
+    async def unbind_qq_globally(self, qq_id: str) -> str | None:
+        """Unbind qq_id globally and return the unbound GitHub ID, if any."""
+        manager = self.get_manager_for_repo(self.default_repo or "__global__")
+        return await manager.unbind_qq_globally(qq_id)
+
+    async def bind_github_qq_to_repo(
+        self, github_id: str, qq_id: str, repo: str, verified_via: str = "at"
+    ) -> bool:
+        """Bind github_id and qq_id for repo."""
         manager = self.get_manager_for_repo(repo)
-        return await manager.bind_github_qq_to_repo(github_id, qq_id, repo)
+        return await manager.bind_github_qq_to_repo(
+            github_id, qq_id, repo, verified_via=verified_via
+        )
+
+    async def bind_verified_github_qq_to_repo(
+        self,
+        github_id: str,
+        qq_id: str,
+        repo: str = "",
+        verified_via: str = "oauth",
+    ) -> tuple[bool, str]:
+        """Atomically bind github_id <-> qq_id in user_bindings and record repo Star if applicable."""
+        manager = self.get_manager_for_repo(repo or self.default_repo or "__global__")
+        return await manager.bind_verified_github_qq_to_repo(
+            github_id, qq_id, repo, verified_via=verified_via
+        )
 
     async def unbind_qq_from_repo(self, qq_id: str, repo: str) -> bool:
-        """从指定仓库解绑QQ号"""
+        """Unbind qq_id globally."""
         manager = self.get_manager_for_repo(repo)
         return await manager.unbind_qq_from_repo(qq_id, repo)
 
     async def get_stars_count_for_repo(self, repo: str) -> int:
-        """获取指定仓库的Star用户总数"""
+        """Get stargazer count for repo."""
         manager = self.get_manager_for_repo(repo)
         return await manager.get_stars_count_for_repo(repo)
 
     async def get_bound_count_for_repo(self, repo: str) -> int:
-        """获取指定仓库已绑定QQ号的用户数量"""
+        """Get bound user count for repo."""
         manager = self.get_manager_for_repo(repo)
         return await manager.get_bound_count_for_repo(repo)
 
-    async def get_qq_bound_repos(self, qq_id: str) -> List[str]:
-        """
-        使用单次查询获取该 QQ 绑定的所有 repo，然后按照以下顺序返回：
-        1. 如果 default_repo 存在且已绑定，则先返回；
-        2. 按照 group_repo_map 的顺序返回已绑定的仓库（去重）；
-        3. 将其他未在配置中的仓库追加在最后（按字典顺序保证确定性）。
-        """
+    async def get_total_bound_count(self) -> int:
+        """Get total globally bound QQ users."""
+        manager = self.get_manager_for_repo(self.default_repo or "__global__")
+        return await manager.get_total_bound_count()
 
+    # --- Join request persistence (for OAuth mode expected GitHub ID matching) ---
+
+    async def save_join_request(
+        self, group_id: str, qq_id: str, github_id: str
+    ) -> bool:
+        """Persist a join request's submitted GitHub ID for later OAuth verification."""
+        current_time = int(time.time())
         try:
-            # 一次性查询数据库，获取该 qq_id 绑定的所有 repo
-            async with aiosqlite.connect(DB_PATH) as conn:
+            async with aiosqlite.connect(self.db_path) as conn:
+                await conn.execute(
+                    """
+                    INSERT INTO join_requests (group_id, qq_id, github_id, created_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(group_id, qq_id) DO UPDATE SET
+                        github_id = excluded.github_id,
+                        created_at = excluded.created_at
+                    """,
+                    (str(group_id), str(qq_id), github_id, current_time),
+                )
+                await conn.commit()
+                return True
+        except Exception as e:
+            logger.error(f"[GitHub Star Verify] 保存入群申请记录失败: {e}")
+            return False
+
+    async def consume_join_request(
+        self, group_id: str, qq_id: str, max_age: int = 86400
+    ) -> str | None:
+        """Fetch and remove a recent join request GitHub ID for (group_id, qq_id)."""
+        cutoff = int(time.time()) - max_age
+        try:
+            async with aiosqlite.connect(self.db_path) as conn:
                 async with conn.execute(
-                    "SELECT DISTINCT repo FROM github_stars WHERE qq_id = ?",
-                    (qq_id,)
+                    """
+                    SELECT github_id, created_at FROM join_requests
+                    WHERE group_id = ? AND qq_id = ?
+                    """,
+                    (str(group_id), str(qq_id)),
+                ) as cursor:
+                    row = await cursor.fetchone()
+
+                if row:
+                    await conn.execute(
+                        "DELETE FROM join_requests WHERE group_id = ? AND qq_id = ?",
+                        (str(group_id), str(qq_id)),
+                    )
+                    await conn.commit()
+                    github_id, created_at = row
+                    if created_at >= cutoff:
+                        return github_id
+                return None
+        except Exception as e:
+            logger.error(f"[GitHub Star Verify] 读取入群申请记录失败: {e}")
+            return None
+
+    async def cleanup_expired_join_requests(self, max_age: int = 86400) -> int:
+        """Delete stale join request records older than max_age seconds."""
+        cutoff = int(time.time()) - max_age
+        try:
+            async with aiosqlite.connect(self.db_path) as conn:
+                cursor = await conn.execute(
+                    "DELETE FROM join_requests WHERE created_at < ?",
+                    (cutoff,),
+                )
+                await conn.commit()
+                return cursor.rowcount
+        except Exception as e:
+            logger.warning(f"[GitHub Star Verify] 清理过期入群申请记录失败: {e}")
+            return 0
+
+    # --- OAuth session persistence (survives plugin restarts) ---
+
+    async def save_oauth_session(
+        self,
+        *,
+        sid: str,
+        qq_id: str,
+        group_id: str,
+        repo: str,
+        expected_github_id: str,
+        nickname: str,
+        platform_id: str,
+        is_join_verify: bool,
+        expires_at: int,
+    ) -> bool:
+        """Persist an active OAuth session so verification can resume after restarts."""
+        current_time = int(time.time())
+        try:
+            async with aiosqlite.connect(self.db_path) as conn:
+                await conn.execute(
+                    """
+                    INSERT OR REPLACE INTO oauth_sessions (
+                        sid, qq_id, group_id, repo, expected_github_id,
+                        nickname, platform_id, is_join_verify, expires_at, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        sid,
+                        str(qq_id),
+                        str(group_id),
+                        repo,
+                        expected_github_id or "",
+                        nickname or str(qq_id),
+                        platform_id or "",
+                        1 if is_join_verify else 0,
+                        int(expires_at),
+                        current_time,
+                    ),
+                )
+                await conn.commit()
+                return True
+        except Exception as e:
+            logger.error(f"[GitHub Star Verify] 保存 OAuth 会话失败: {e}")
+            return False
+
+    async def get_active_oauth_sessions(self) -> list[dict[str, Any]]:
+        """Load unexpired OAuth sessions and prune expired ones."""
+        now = int(time.time())
+        try:
+            async with aiosqlite.connect(self.db_path) as conn:
+                await conn.execute(
+                    "DELETE FROM oauth_sessions WHERE expires_at <= ?", (now,)
+                )
+                await conn.commit()
+                conn.row_factory = aiosqlite.Row
+                async with conn.execute(
+                    "SELECT * FROM oauth_sessions WHERE expires_at > ?", (now,)
                 ) as cursor:
                     rows = await cursor.fetchall()
-                    found = {row[0] for row in rows}
+                    return [dict(row) for row in rows]
+        except Exception as e:
+            logger.error(f"[GitHub Star Verify] 加载活跃 OAuth 会话失败: {e}")
+            return []
+
+    async def delete_oauth_session(self, sid: str) -> bool:
+        """Delete a single OAuth session by sid."""
+        try:
+            async with aiosqlite.connect(self.db_path) as conn:
+                await conn.execute("DELETE FROM oauth_sessions WHERE sid = ?", (sid,))
+                await conn.commit()
+                return True
+        except Exception as e:
+            logger.warning(f"[GitHub Star Verify] 删除 OAuth 会话失败: {e}")
+            return False
+
+    async def delete_oauth_sessions_for_user(
+        self, group_id: str, qq_id: str
+    ) -> list[str]:
+        """Delete all OAuth sessions for a user in a group and return deleted sids."""
+        try:
+            async with aiosqlite.connect(self.db_path) as conn:
+                async with conn.execute(
+                    "SELECT sid FROM oauth_sessions WHERE group_id = ? AND qq_id = ?",
+                    (str(group_id), str(qq_id)),
+                ) as cursor:
+                    sids = [row[0] for row in await cursor.fetchall()]
+                if sids:
+                    await conn.execute(
+                        "DELETE FROM oauth_sessions WHERE group_id = ? AND qq_id = ?",
+                        (str(group_id), str(qq_id)),
+                    )
+                    await conn.commit()
+                return sids
+        except Exception as e:
+            logger.warning(f"[GitHub Star Verify] 删除用户 OAuth 会话失败: {e}")
+            return []
+
+    # --- Per-group settings persistence ---
+
+    async def get_group_setting(self, group_id: str) -> dict[str, Any] | None:
+        """Return per-group override {enabled, require_star, repo}, or None if unset."""
+        try:
+            async with aiosqlite.connect(self.db_path) as conn:
+                async with conn.execute(
+                    """
+                    SELECT enabled, require_star, repo
+                    FROM group_settings
+                    WHERE group_id = ?
+                    """,
+                    (str(group_id),),
+                ) as cursor:
+                    row = await cursor.fetchone()
+                    if row is None:
+                        return None
+                    return {
+                        "enabled": bool(row[0]),
+                        "require_star": bool(row[1]),
+                        "repo": str(row[2] or "").strip(),
+                    }
+        except Exception as e:
+            logger.error(f"[GitHub Star Verify] 查询群组验证规则失败: {e}")
+            return None
+
+    async def set_group_setting(
+        self,
+        group_id: str,
+        *,
+        enabled: bool = True,
+        require_star: bool = True,
+        repo: str = "",
+    ) -> bool:
+        """Persist per-group verification rule override."""
+        current_time = int(time.time())
+        try:
+            async with aiosqlite.connect(self.db_path) as conn:
+                await conn.execute(
+                    """
+                    INSERT INTO group_settings (group_id, enabled, require_star, repo, updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(group_id) DO UPDATE SET
+                        enabled = excluded.enabled,
+                        require_star = excluded.require_star,
+                        repo = excluded.repo,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        str(group_id),
+                        1 if enabled else 0,
+                        1 if require_star else 0,
+                        repo.strip(),
+                        current_time,
+                    ),
+                )
+                await conn.commit()
+                return True
+        except Exception as e:
+            logger.error(f"[GitHub Star Verify] 保存群组验证规则失败: {e}")
+            return False
+
+    async def reset_group_setting(self, group_id: str) -> bool:
+        """Remove per-group override so WebUI config applies."""
+        try:
+            async with aiosqlite.connect(self.db_path) as conn:
+                await conn.execute(
+                    "DELETE FROM group_settings WHERE group_id = ?",
+                    (str(group_id),),
+                )
+                await conn.commit()
+                return True
+        except Exception as e:
+            logger.error(f"[GitHub Star Verify] 重置群组验证规则失败: {e}")
+            return False
+
+    async def get_group_require_star(self, group_id: str) -> bool | None:
+        """Backward-compatible wrapper returning per-group require_star override."""
+        setting = await self.get_group_setting(group_id)
+        return setting["require_star"] if setting is not None else None
+
+    async def set_group_require_star(
+        self, group_id: str, require_star: bool, repo: str = ""
+    ) -> bool:
+        """Backward-compatible wrapper saving per-group require_star override."""
+        return await self.set_group_setting(
+            group_id, enabled=True, require_star=require_star, repo=repo
+        )
+
+    async def reset_group_require_star(self, group_id: str) -> bool:
+        """Backward-compatible wrapper resetting per-group override."""
+        return await self.reset_group_setting(group_id)
+
+    async def get_qq_bound_repos(self, qq_id: str) -> list[str]:
+        """Return all real repos starred by qq_id's globally bound GitHub account."""
+        try:
+            async with aiosqlite.connect(self.db_path) as conn:
+                async with conn.execute(
+                    """
+                    SELECT DISTINCT s.repo
+                    FROM user_bindings u
+                    INNER JOIN github_stars s
+                        ON LOWER(s.github_id) = u.github_id_lower
+                    WHERE u.qq_id = ?
+                    """,
+                    (str(qq_id),),
+                ) as cursor:
+                    rows = await cursor.fetchall()
+                    found = {row[0] for row in rows if _is_real_repo(row[0])}
         except Exception as e:
             logger.error(f"[GitHub Star Verify] 查询绑定仓库失败: {e}")
             return []
@@ -611,31 +1260,26 @@ class MultiRepoGitHubStarManager:
         if not found:
             return []
 
-        bound_repos: List[str] = []
+        bound_repos: list[str] = []
 
-        # default_repo 优先
         if self.default_repo and self.default_repo in found:
             bound_repos.append(self.default_repo)
 
-        # 按 group_repo_map 的顺序加入已绑定且未加入的仓库
         added = set(bound_repos)
         for r in self.group_repo_map.values():
-            if not r:
-                continue
-            if r in added:
+            if not r or r in added:
                 continue
             if r in found:
                 bound_repos.append(r)
                 added.add(r)
 
-        # 将数据库中存在但未在配置中的仓库追加（保持确定性，按排序）
         others = sorted(found - added)
         bound_repos.extend(others)
 
         return bound_repos
 
     async def close(self):
-        """关闭HTTP客户端"""
+        """Close the shared HTTP client."""
         if self.http_client:
             await self.http_client.aclose()
             logger.debug("[GitHub Star Verify] HTTP客户端已关闭")

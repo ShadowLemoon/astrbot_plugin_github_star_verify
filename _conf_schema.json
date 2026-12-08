@@ -1,27 +1,138 @@
 {
+  "verification_mode": {
+    "description": "验证模式",
+    "type": "string",
+    "options": ["at", "oauth"],
+    "default": "at",
+    "hint": "at：原有模式（入群后 @机器人 回复 GitHub 用户名）；oauth：OAuth 模式（入群申请填 GitHub ID 自动审批 -> 入群先禁言 -> Cloudflare Worker OAuth 登录确认本人 -> 自动解禁并绑定 QQ）"
+  },
+  "group_rules": {
+    "description": "群组验证规则（推荐）",
+    "type": "template_list",
+    "default": [],
+    "hint": "按群选择验证类型：「Star 验证群」需填目标仓库，「仅身份验证群」只需填群号、不要求 Star 也不展示仓库。优先级高于旧版 group_repo_map 与默认仓库",
+    "templates": {
+      "star_verify": {
+        "name": "⭐ Star 验证群（需 Star 指定仓库）",
+        "hint": "验证 GitHub 本人身份且必须已 Star 目标仓库",
+        "items": {
+          "group_id": {
+            "description": "QQ 群号",
+            "type": "string",
+            "default": "",
+            "hint": "需要启用验证的 QQ 群号"
+          },
+          "repo": {
+            "description": "目标 GitHub 仓库",
+            "type": "string",
+            "default": "",
+            "hint": "格式：owner/repo，例如 AstrBotDevs/AstrBot"
+          }
+        }
+      },
+      "identity_only": {
+        "name": "🪪 仅身份验证群（不要求 Star）",
+        "hint": "仅验证 GitHub 本人身份并绑定 QQ，无需配置目标仓库",
+        "items": {
+          "group_id": {
+            "description": "QQ 群号",
+            "type": "string",
+            "default": "",
+            "hint": "需要启用验证的 QQ 群号"
+          }
+        }
+      }
+    }
+  },
   "github_token": {
-    "description": "GitHub API Token（必需）",
+    "description": "GitHub API Token（@模式必需，OAuth模式可选）",
     "type": "string",
     "default": "",
-    "hint": "获取地址：https://github.com/settings/tokens"
+    "hint": "获取地址：https://github.com/settings/tokens。OAuth 模式通过用户授权实时核验，仅在使用 /github sync 或提高主页预览 API 限额时需要"
   },
   "github_repo": {
-    "description": "默认GitHub仓库（可选）",
+    "description": "默认 GitHub 仓库（可选，留空则仅对已配置群生效）",
     "type": "string",
-    "default": "AstrBotDevs/AstrBot",
-    "hint": "默认要验证Star的仓库，格式：owner/repo。当群组未在group_repo_map中配置时使用此仓库"
+    "default": "",
+    "hint": "留空推荐！若填写（如 owner/repo），所有未单独配置规则且机器人为管理员的群都会默认要求 Star 该仓库"
   },
   "group_repo_map": {
-    "description": "群组仓库映射配置",
+    "description": "旧版群组仓库映射（兼容保留）",
     "type": "list",
     "default": [],
-    "hint": "群号与仓库的映射关系，每行一个映射，格式：群号:仓库。例如：123456789:owner/repo。优先级高于默认仓库"
+    "hint": "兼容旧配置的写法，每行格式：群号:owner/repo。新配置建议直接使用上方「群组验证规则」"
   },
-  "verification_timeout": {
-    "description": "验证超时时间（秒）",
+  "oauth_worker_url": {
+    "description": "OAuth Worker 服务地址（OAuth模式必需）",
+    "type": "string",
+    "default": "",
+    "hint": "部署在 Cloudflare Workers 的 OAuth 服务根地址，例如：https://github-star-verify.example.com"
+  },
+  "oauth_secret": {
+    "description": "OAuth 共享密钥（OAuth模式必需）",
+    "type": "string",
+    "default": "",
+    "hint": "与 Cloudflare Worker 环境变量 OAUTH_SECRET 完全一致的随机长字符串，用于链接签名与轮询鉴权"
+  },
+  "oauth_poll_interval": {
+    "description": "OAuth 状态轮询间隔（秒）",
+    "type": "int",
+    "default": 5,
+    "hint": "仅在有待验证成员时轮询 Worker，最小 2 秒，默认 5 秒"
+  },
+  "oauth_mute_duration": {
+    "description": "OAuth 模式入群禁言与验证有效期（秒）",
+    "type": "int",
+    "default": 43200,
+    "hint": "默认 43200 秒（12 小时）；入群禁言时长、OAuth 链接有效期与超时移出时间均以此对齐。设为 0 则回退到 verification_timeout + kick_delay；验证通过后立即解除禁言"
+  },
+  "oauth_auto_approve_join_request": {
+    "description": "OAuth 模式自动同意合规入群申请",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后，入群申请填写了有效且未被其他 QQ 绑定的 GitHub ID 时自动同意入群"
+  },
+  "oauth_auto_reject_invalid_request": {
+    "description": "OAuth 模式自动拒绝无效/冲突入群申请",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后，入群申请未填写有效 GitHub ID、误填仓库名/组织名或该 ID 已被其他 QQ 绑定时自动拒绝；关闭则留待群管手动处理"
+  },
+  "oauth_reject_invalid_reason": {
+    "description": "入群申请格式无效时的拒绝理由",
+    "type": "string",
+    "default": "请在入群申请中填写有效的 GitHub 用户名",
+    "hint": "自动拒绝无效入群申请时展示给申请人的理由"
+  },
+  "oauth_reject_bound_reason": {
+    "description": "GitHub ID 已被绑定时的拒绝理由",
+    "type": "string",
+    "default": "该 GitHub 用户名已被其他 QQ 号绑定",
+    "hint": "自动拒绝已被他人绑定的 GitHub ID 入群申请时的理由"
+  },
+  "notify_join_request": {
+    "description": "入群申请群内播报",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后，有人申请入群时在群内发送申请人信息与处理结果"
+  },
+  "notify_join_request_screenshot": {
+    "description": "入群申请附带 GitHub 主页预览图",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后，对有效 GitHub 账号的入群申请自动生成主页预览图并随通知发送（包含头像、注册时间、关注数与近期公开仓库）"
+  },
+  "notify_join_request_cooldown": {
+    "description": "入群申请群播报防刷屏冷却（秒）",
     "type": "int",
     "default": 300,
-    "hint": "用户必须在此时间内完成验证，默认5分钟"
+    "hint": "同一用户在此时间内重复提交申请不重复刷屏播报（若从拒绝修正为通过，会额外播报一次）；设为 0 不限制"
+  },
+  "verification_timeout": {
+    "description": "验证超时时间（秒，@模式使用）",
+    "type": "int",
+    "default": 300,
+    "hint": "@模式下用户必须在此时间内完成验证，默认 5 分钟"
   },
   "kick_delay": {
     "description": "踢出延迟时间（秒）",
@@ -30,16 +141,34 @@
     "hint": "验证超时警告后等待多久执行踢出操作"
   },
   "join_prompt": {
-    "description": "入群验证提示语",
+    "description": "入群验证提示语（@模式）",
     "type": "string",
     "default": "欢迎 {member_name} 加入本群！\n请在 {timeout} 分钟内 @我 并回复你的GitHub用户名来完成验证。\n格式：@机器人 GitHub用户名\n只有Star过 {repo} 的用户才能留在群里。",
-    "hint": "新成员入群时的提示消息，支持变量：{member_name}, {timeout}, {repo}"
+    "hint": "@模式下新成员入群时的提示消息，支持变量：{member_name}, {timeout}, {repo}"
+  },
+  "oauth_join_prompt": {
+    "description": "入群验证提示语（OAuth模式，Star验证群）",
+    "type": "string",
+    "default": "欢迎 {member_name} 加入本群！\n请在 {timeout_text} 内打开下方链接，登录 GitHub 完成验证：{expected_hint}\n{oauth_url}\n只有 Star 过 {repo} 的用户才能留在群里，验证通过后将自动解除禁言。",
+    "hint": "Star 验证群的入群提示消息，支持变量：{member_name}, {timeout_text}, {timeout}, {repo}, {oauth_url}, {expected_hint}, {expected_github}"
+  },
+  "oauth_join_prompt_no_star": {
+    "description": "入群验证提示语（OAuth模式，仅身份验证群）",
+    "type": "string",
+    "default": "欢迎 {member_name} 加入本群！\n请在 {timeout_text} 内打开下方链接，登录 GitHub 完成验证：{expected_hint}\n{oauth_url}\n验证通过后将自动解除禁言并绑定 QQ。",
+    "hint": "仅身份验证群（无仓库、不要求 Star）的入群提示消息，支持变量：{member_name}, {timeout_text}, {timeout}, {oauth_url}, {expected_hint}, {expected_github}"
+  },
+  "oauth_welcome_message": {
+    "description": "验证成功消息（OAuth模式）",
+    "type": "string",
+    "default": "{at_user} GitHub 验证成功（{github_id}），已解除禁言，欢迎加入本群！",
+    "hint": "OAuth模式验证通过并解除禁言后的欢迎消息，支持变量：{at_user}, {repo}, {github_id}"
   },
   "welcome_message": {
-    "description": "验证成功消息",
+    "description": "验证成功消息（@模式）",
     "type": "string",
     "default": "{at_user} GitHub验证成功！欢迎加入本群！",
-    "hint": "用户验证成功后的欢迎消息，支持变量：{at_user}, {repo}"
+    "hint": "@模式用户验证成功后的欢迎消息，支持变量：{at_user}, {repo}, {github_id}"
   },
   "failure_message": {
     "description": "验证超时警告消息",
@@ -63,7 +192,7 @@
     "description": "用户名已绑定提示消息",
     "type": "string",
     "default": "{at_user} 验证失败：该GitHub用户名已被其他QQ号绑定。",
-    "hint": "GitHub用户名已被其他QQ绑定时的提示，支持变量：{at_user}"
+    "hint": "GitHub用户名已被其他QQ绑定时的提示，支持变量：{at_user}, {repo}, {github_id}"
   },
   "invalid_github_message": {
     "description": "格式错误提示消息",
