@@ -2,6 +2,7 @@
 __pycache__/
 .pytest_cache/
 .pai/
+AGENTS.local.md
 oauth_worker/wrangler.toml
 oauth_worker/.wrangler/
 oauth_worker/node_modules/
