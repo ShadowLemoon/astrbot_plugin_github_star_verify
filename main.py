@@ -7,7 +7,7 @@ from typing import Any
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, filter
-from astrbot.api.message_components import At, Plain
+from astrbot.api.message_components import At, Image, Plain
 from astrbot.api.star import Context, Star
 
 from .github_manager import MultiRepoGitHubStarManager
@@ -265,6 +265,8 @@ class GitHubStarVerifyPlugin(Star):
         self.oauth_timeout_tasks: dict[str, asyncio.Task] = {}  # sid -> task
         self.oauth_poll_task: asyncio.Task | None = None
         self._purge_tasks: dict[tuple[str, str], asyncio.Task] = {}
+        self._homepage_cooldown: dict[str, float] = {}
+        self._homepage_sem = asyncio.Semaphore(2)
         self._bg_tasks: set[asyncio.Task] = set()
         self._join_notice_cache: dict[tuple[str, str], dict[str, Any]] = {}
 
@@ -3243,6 +3245,47 @@ class GitHubStarVerifyPlugin(Star):
                 f"❌ 你还没有绑定任何GitHub用户。\n🎯 当前群规则: {current_label}\n{bind_hint}"
             )
 
+    @github_commands.command("myhomepage", alias={"主页", "homepage"})
+    async def my_homepage_command(self, event: AstrMessageEvent):
+        """生成并发送自己的 GitHub 主页预览卡片（含限流）"""
+        if not await self._ensure_github_manager():
+            yield event.plain_result("GitHub管理器未初始化，请联系管理员。")
+            return
+
+        uid = str(event.get_sender_id())
+        github_id = await self.github_manager.get_github_id_for_qq(uid)
+        if not github_id:
+            yield event.plain_result("❌ 你还没有绑定 GitHub 账号，请先完成绑定。")
+            return
+
+        cooldown_sec = 60
+        now = time.monotonic()
+        last_ts = self._homepage_cooldown.get(uid, 0.0)
+        if now - last_ts < cooldown_sec:
+            remaining = max(1, int(cooldown_sec - (now - last_ts)))
+            yield event.plain_result(f"⏳ 请求过于频繁，请 {remaining} 秒后再试。")
+            return
+
+        self._homepage_cooldown[uid] = now
+        if len(self._homepage_cooldown) > 500:
+            self._homepage_cooldown = {
+                k: v for k, v in self._homepage_cooldown.items() if now - v < cooldown_sec
+            }
+
+        async with self._homepage_sem:
+            image_bytes, _ = await render_profile_preview(
+                self,
+                self.github_manager.http_client,
+                github_id,
+                self.github_token,
+            )
+
+        if not image_bytes:
+            yield event.plain_result("❌ 生成 GitHub 主页预览失败，请稍后重试。")
+            return
+
+        yield event.chain_result([Image.fromBytes(image_bytes)])
+
     @github_commands.command("help", alias={"帮助"})
     async def user_help_command(self, event: AstrMessageEvent):
         """显示帮助信息"""
@@ -3251,6 +3294,7 @@ class GitHubStarVerifyPlugin(Star):
 /github [bind|绑定] <用户名> - 绑定GitHub用户名（OAuth模式下自动转为OAuth链接验证）
 /github [unbind|解绑] - 全局解绑已绑定的GitHub用户
 /github [mystatus|状态] - 查看绑定状态
+/github [myhomepage|主页] - 生成自己的 GitHub 主页预览卡片（60秒冷却）
 /github [help|帮助] - 显示帮助信息
 
 管理员命令：
