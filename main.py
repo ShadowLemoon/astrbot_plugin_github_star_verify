@@ -3009,6 +3009,87 @@ class GitHubStarVerifyPlugin(Star):
             yield event.plain_result("你当前还没有绑定任何GitHub用户。")
 
     @filter.permission_type(filter.PermissionType.ADMIN)
+    @github_commands.command("adminbind", alias={"手动绑定", "代绑", "binduser"})
+    async def admin_bind_command(
+        self, event: AstrMessageEvent, arg1: str = "", arg2: str = ""
+    ):
+        """管理员手动为指定成员绑定 GitHub ID：/github adminbind <@群友|QQ> <GitHub用户名>"""
+        if event.get_platform_name() != "aiocqhttp":
+            return
+
+        if not await self._ensure_github_manager():
+            yield event.plain_result("GitHub管理器未初始化。")
+            return
+
+        if arg2:
+            target_qq = self._extract_target_qq(event, arg1)
+            github_raw = arg2
+        else:
+            target_qq = self._extract_target_qq(event, "")
+            github_raw = arg1
+
+        if not target_qq:
+            yield event.plain_result(
+                "请指定目标成员，用法：/github adminbind <@群友 或 QQ号> <GitHub用户名>"
+            )
+            return
+
+        github_username = self._extract_github_username(github_raw)
+        if not github_username:
+            yield event.plain_result(
+                "请提供有效的 GitHub 用户名，用法：/github adminbind <@群友 或 QQ号> <GitHub用户名>"
+            )
+            return
+
+        group_id = event.get_group_id()
+        gid = str(group_id) if group_id else ""
+        policy = await self.get_group_policy(group_id)
+        repo_for_bind = (
+            policy.repo if (policy.enabled and policy.require_star and policy.repo) else ""
+        )
+
+        ok, reason = await self.github_manager.bind_verified_github_qq_to_repo(
+            github_username, target_qq, repo_for_bind, verified_via="admin"
+        )
+        if not ok:
+            if reason == "already_bound_github":
+                yield event.plain_result(
+                    f"❌ GitHub 用户 {github_username} 已被其他 QQ 号绑定。"
+                )
+            elif reason == "already_bound_qq":
+                bound_gh = await self.github_manager.get_github_id_for_qq(target_qq) or ""
+                yield event.plain_result(
+                    f"❌ QQ {target_qq} 已绑定 GitHub 用户 {bound_gh}，一个 QQ 只能对应一个 GitHub 账号。"
+                )
+            else:
+                yield event.plain_result("❌ 手动绑定失败，请稍后重试。")
+            return
+
+        if gid:
+            await self._cleanup_user_verification_state(gid, target_qq)
+            try:
+                await event.bot.api.call_action(
+                    "set_group_ban",
+                    group_id=int(gid),
+                    user_id=int(target_qq),
+                    duration=0,
+                )
+            except Exception as e:
+                logger.warning(
+                    f"[GitHub Star Verify] 手动绑定后解禁用户 {target_qq} 失败: {e}"
+                )
+        await self._cancel_satisfied_purges_for_qq(target_qq)
+
+        scope_label = (
+            _format_binding_scope(policy.binding_scope)
+            if policy.enabled
+            else "全局身份绑定"
+        )
+        yield event.plain_result(
+            f"✅ 已手动将 QQ {target_qq} 绑定到 GitHub 用户 {github_username}（{scope_label}）。"
+        )
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
     @github_commands.command("check", alias={"查验", "查询", "checkuser"})
     async def check_user_status_command(
         self, event: AstrMessageEvent, target: str = ""
@@ -3038,6 +3119,7 @@ class GitHubStarVerifyPlugin(Star):
             via_map = {
                 "oauth": "GitHub OAuth",
                 "at": "@验证",
+                "admin": "管理员手动绑定",
                 "legacy": "历史绑定",
             }
             via_label = via_map.get(binding["verified_via"], binding["verified_via"])
@@ -3091,6 +3173,7 @@ class GitHubStarVerifyPlugin(Star):
             via_map = {
                 "oauth": "GitHub OAuth",
                 "at": "@验证",
+                "admin": "管理员手动绑定",
                 "legacy": "历史绑定",
             }
             via_label = via_map.get(binding["verified_via"], binding["verified_via"])
@@ -3152,6 +3235,7 @@ class GitHubStarVerifyPlugin(Star):
 /github star [on [owner/repo]|off|reset] - 切换/重置本群 Star 要求
 /github resend <@群友|QQ> - 为成员重发不限预期账号的 OAuth 链接（别名：reset / 重发）
 /github bypass <@群友|QQ> - 手动放行成员并解除禁言（别名：unban / 放行 / 解禁）
+/github adminbind <@群友|QQ> <GitHub用户名> - 管理员手动绑定成员 GitHub ID（别名：手动绑定 / 代绑）
 /github sync [仓库] - 同步GitHub Star用户数据（需配置 github_token）
 /github status - 查看插件状态
 /github check <@群友|QQ> - 查询指定成员的绑定与验证状态（别名：查验 / 查询）
