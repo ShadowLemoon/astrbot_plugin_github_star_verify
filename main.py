@@ -7,6 +7,7 @@ from typing import Any
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, filter
+from astrbot.api.message_components import At, Plain
 from astrbot.api.star import Context, Star
 
 from .github_manager import MultiRepoGitHubStarManager
@@ -239,6 +240,20 @@ class GitHubStarVerifyPlugin(Star):
             "invalid_github_message",
             "{at_user} 验证失败：请提供有效的GitHub用户名。格式：@机器人 GitHub用户名",
         )
+        self.config_purge_whitelist: set[str] = {
+            str(item).strip()
+            for item in (config.get("purge_whitelist") or [])
+            if str(item).strip()
+        }
+        self.purge_timeout = max(60, int(config.get("purge_timeout", 86400)))
+        self.purge_notice_message = config.get(
+            "purge_notice_message",
+            "⚠️ 本群已开启大清洗模式：以下 {count} 位未验证成员需在 {timeout} 内完成 GitHub 身份验证，逾期将被移出群聊。\n{verify_guide}\n{mentions}",
+        )
+        self.purge_kick_message = config.get(
+            "purge_kick_message",
+            "{member_name}（{qq_id}）因在大清洗时限内未完成 GitHub 身份验证，已被移出群聊。",
+        )
 
         # State management (at mode)
         self.pending: dict[str, str] = {}  # user_id -> group_id
@@ -249,6 +264,7 @@ class GitHubStarVerifyPlugin(Star):
         self.oauth_user_sid: dict[tuple[str, str], str] = {}  # (gid, uid) -> sid
         self.oauth_timeout_tasks: dict[str, asyncio.Task] = {}  # sid -> task
         self.oauth_poll_task: asyncio.Task | None = None
+        self._purge_tasks: dict[tuple[str, str], asyncio.Task] = {}
         self._bg_tasks: set[asyncio.Task] = set()
         self._join_notice_cache: dict[tuple[str, str], dict[str, Any]] = {}
 
@@ -445,6 +461,7 @@ class GitHubStarVerifyPlugin(Star):
             await self.github_manager.cleanup_expired_join_requests()
             if self.verification_mode == "oauth" and self.oauth_client.is_configured():
                 await self._restore_oauth_sessions()
+            await self._restore_purge_targets()
 
     async def terminate(self):
         """AstrBot plugin shutdown hook."""
@@ -456,11 +473,15 @@ class GitHubStarVerifyPlugin(Star):
         for task in list(self.oauth_timeout_tasks.values()):
             if not task.done():
                 task.cancel()
+        for task in list(self._purge_tasks.values()):
+            if not task.done():
+                task.cancel()
         for task in list(self._bg_tasks):
             if not task.done():
                 task.cancel()
         self.timeout_tasks.clear()
         self.oauth_timeout_tasks.clear()
+        self._purge_tasks.clear()
         self._bg_tasks.clear()
         await self.oauth_client.close()
         if self.github_manager:
@@ -618,8 +639,10 @@ class GitHubStarVerifyPlugin(Star):
             return None
 
     async def _cleanup_user_verification_state(self, gid: str, uid: str) -> bool:
-        """Clean up all pending verification states (@ mode, OAuth session, join request) for a user."""
+        """Clean up all pending verification states (@ mode, OAuth session, join request, purge) for a user."""
         cleaned = False
+        if await self._cancel_purge_for_user(str(gid), str(uid)):
+            cleaned = True
         if uid in self.pending and (not gid or self.pending.get(uid) == str(gid)):
             self.pending.pop(uid, None)
             old_task = self.timeout_tasks.pop(uid, None)
@@ -1493,6 +1516,7 @@ class GitHubStarVerifyPlugin(Star):
 
         await self.github_manager.delete_oauth_session(session.sid)
         await self.oauth_client.ack_sessions([session.sid])
+        await self._cancel_satisfied_purges_for_qq(session.qq_id)
 
         # Unmute (for join verification) and announce welcome.
         if bot is not None:
@@ -1899,10 +1923,483 @@ class GitHubStarVerifyPlugin(Star):
             self.pending.pop(uid, None)
             self.timeout_tasks.pop(uid, None)
 
+    @staticmethod
+    def _parse_duration_seconds(raw: str, default_seconds: int) -> int | None:
+        """Parse duration strings like '300', '30m', '24h', '3d' into seconds, or None if invalid."""
+        text = str(raw or "").strip().lower()
+        if not text:
+            return max(60, default_seconds)
+        unit = text[-1]
+        multipliers = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+        if unit in multipliers:
+            num_part = text[:-1].strip()
+            if num_part.isdigit():
+                return max(60, int(num_part) * multipliers[unit])
+            return None
+        if text.isdigit():
+            return max(60, int(text))
+        return None
+
+    async def _get_effective_purge_whitelist(self, gid: str) -> set[str]:
+        """Merge WebUI purge_whitelist with SQLite purge_whitelist for a group."""
+        wl = set(self.config_purge_whitelist)
+        if self.github_manager:
+            db_wl = await self.github_manager.get_purge_whitelist(gid)
+            wl.update(db_wl)
+        return wl
+
+    async def _is_user_verified_for_purge(self, gid: str, uid: str) -> bool:
+        """Check whether uid satisfies the group's verification policy for purge exemption."""
+        if not self.github_manager:
+            return False
+        policy = await self.get_group_policy(gid)
+        if policy.require_star and policy.repo:
+            return bool(
+                await self.github_manager.is_qq_bound_to_repo(uid, policy.binding_scope)
+            )
+        return bool(await self.github_manager.get_github_id_for_qq(uid))
+
+    async def _cancel_purge_for_user(self, gid: str, uid: str) -> bool:
+        """Cancel any pending purge task and remove the user from purge_targets."""
+        key = (str(gid), str(uid))
+        task = self._purge_tasks.pop(key, None)
+        if task and not task.done():
+            task.cancel()
+        removed = False
+        if self.github_manager:
+            removed = await self.github_manager.remove_purge_target(str(gid), str(uid))
+        return bool(task or removed)
+
+    async def _cancel_purge_for_qq_globally(self, uid: str) -> bool:
+        """Cancel pending purge tasks and remove purge_targets for uid across all groups."""
+        qq = str(uid)
+        cancelled = False
+        for key in [k for k in self._purge_tasks if k[1] == qq]:
+            task = self._purge_tasks.pop(key, None)
+            if task and not task.done():
+                task.cancel()
+            cancelled = True
+        removed = 0
+        if self.github_manager:
+            removed = await self.github_manager.remove_purge_target_for_qq(qq)
+        return bool(cancelled or removed)
+
+    async def _cancel_satisfied_purges_for_qq(self, uid: str) -> None:
+        """Cancel pending purge tasks for uid in all groups whose policy is now satisfied."""
+        qq = str(uid)
+        gids = {k[0] for k in self._purge_tasks if k[1] == qq}
+        for g in gids:
+            if await self._is_user_verified_for_purge(g, qq):
+                await self._cancel_purge_for_user(g, qq)
+
+    async def _restore_purge_targets(self):
+        """Restore pending purge targets from SQLite after plugin restart."""
+        if not self.github_manager:
+            return
+        targets = await self.github_manager.get_purge_targets()
+        if not targets:
+            return
+        for row in targets:
+            gid = str(row["group_id"])
+            uid = str(row["qq_id"])
+            nickname = str(row.get("nickname") or uid)
+            platform_id = str(row.get("platform_id") or "")
+            deadline = int(row["deadline"])
+            self._schedule_purge_target(gid, uid, nickname, platform_id, deadline)
+        logger.info(
+            f"[GitHub Star Verify] 已恢复 {len(targets)} 条大清洗待验证任务"
+        )
+
+    def _schedule_purge_target(
+        self,
+        gid: str,
+        uid: str,
+        nickname: str,
+        platform_id: str,
+        deadline: int,
+    ) -> None:
+        key = (str(gid), str(uid))
+        old_task = self._purge_tasks.pop(key, None)
+        if old_task and not old_task.done():
+            old_task.cancel()
+        task = asyncio.create_task(
+            self._purge_timeout_task(str(gid), str(uid), nickname, platform_id, deadline)
+        )
+        self._purge_tasks[key] = task
+
+    async def _purge_timeout_task(
+        self,
+        gid: str,
+        uid: str,
+        nickname: str,
+        platform_id: str,
+        deadline: int,
+    ) -> None:
+        key = (gid, uid)
+        try:
+            delay = max(0, deadline - int(time.time()))
+            if delay > 0:
+                await asyncio.sleep(delay)
+
+            if not await self._ensure_github_manager():
+                return
+
+            # Re-check whitelist and binding right before kicking.
+            wl = await self._get_effective_purge_whitelist(gid)
+            if uid in wl:
+                await self.github_manager.remove_purge_target(gid, uid)
+                return
+
+            if await self._is_user_verified_for_purge(gid, uid):
+                await self.github_manager.remove_purge_target(gid, uid)
+                return
+
+            bot = self._get_bot_client(platform_id)
+            for _ in range(3):
+                if bot:
+                    break
+                await asyncio.sleep(15)
+                bot = self._get_bot_client(platform_id)
+            if not bot:
+                logger.warning(
+                    f"[GitHub Star Verify] 大清洗到期但未找到可用 bot 客户端，跳过踢出 {uid} 并清理记录"
+                )
+                await self.github_manager.remove_purge_target(gid, uid)
+                return
+
+            in_group = await self._is_user_in_group(bot, gid, uid)
+            if in_group is False:
+                await self.github_manager.remove_purge_target(gid, uid)
+                return
+
+            try:
+                member_resp = await bot.api.call_action(
+                    "get_group_member_info",
+                    group_id=int(gid),
+                    user_id=int(uid),
+                    no_cache=True,
+                )
+                member_info = (
+                    member_resp.get("data", member_resp)
+                    if isinstance(member_resp, dict)
+                    else {}
+                )
+                if (
+                    isinstance(member_info, dict)
+                    and str(member_info.get("role") or "member").lower()
+                    in {"owner", "admin"}
+                ):
+                    await self.github_manager.remove_purge_target(gid, uid)
+                    return
+            except Exception:
+                pass
+
+            try:
+                await bot.api.call_action(
+                    "set_group_kick",
+                    group_id=int(gid),
+                    user_id=int(uid),
+                    reject_add_request=False,
+                )
+                kick_msg = self._safe_format(
+                    self.purge_kick_message, member_name=nickname, qq_id=uid
+                )
+                await bot.api.call_action(
+                    "send_group_msg", group_id=int(gid), message=kick_msg
+                )
+                logger.info(
+                    f"[GitHub Star Verify] 大清洗到期，已将未验证成员 {nickname}({uid}) 移出群 {gid}"
+                )
+            except Exception as e:
+                logger.error(
+                    f"[GitHub Star Verify] 大清洗踢出成员 {uid} 失败: {e}"
+                )
+            finally:
+                await self.github_manager.remove_purge_target(gid, uid)
+        except asyncio.CancelledError:
+            pass
+        finally:
+            if self._purge_tasks.get(key) is asyncio.current_task():
+                self._purge_tasks.pop(key, None)
+
+    async def _requeue_user_into_active_purge(
+        self, gid: str, uid: str, bot: Any, platform_id: str
+    ) -> bool:
+        """Re-add uid into an active purge for gid if they are an unverified non-exempt member."""
+        if not self.github_manager or not gid or not uid or not bot:
+            return False
+        targets = await self.github_manager.get_purge_targets(gid)
+        if not targets:
+            return False
+        wl = await self._get_effective_purge_whitelist(gid)
+        if uid in wl or await self._is_user_verified_for_purge(gid, uid):
+            return False
+        try:
+            resp = await bot.api.call_action(
+                "get_group_member_info",
+                group_id=int(gid),
+                user_id=int(uid),
+                no_cache=True,
+            )
+        except Exception:
+            return False
+        info = resp.get("data", resp) if isinstance(resp, dict) else None
+        if not isinstance(info, dict) or not info.get("user_id"):
+            return False
+        if str(info.get("role") or "member").lower() in {"owner", "admin"}:
+            return False
+
+        nickname = str(info.get("card") or info.get("nickname") or uid).strip()
+        deadline = max(max(int(t["deadline"]) for t in targets), int(time.time()) + 60)
+        await self.github_manager.upsert_purge_targets(
+            gid,
+            [
+                {
+                    "qq_id": uid,
+                    "nickname": nickname,
+                    "platform_id": platform_id,
+                    "deadline": deadline,
+                }
+            ],
+        )
+        self._schedule_purge_target(gid, uid, nickname, platform_id, deadline)
+        return True
+
     # GitHub command group
     @filter.command_group("github", alias={"gh"})
     def github_commands(self):
         pass
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @github_commands.command("whitelist", alias={"wl", "白名单"})
+    async def whitelist_command(
+        self, event: AstrMessageEvent, action: str = "list", target: str = ""
+    ):
+        """管理大清洗白名单：/github whitelist <add|remove|list> [@群友|QQ]"""
+        if not await self._ensure_github_manager():
+            yield event.plain_result("GitHub管理器未初始化")
+            return
+
+        gid = str(event.get_group_id() or "")
+        act = str(action or "list").strip().lower()
+
+        if act in {"list", "查看"}:
+            db_wl = await self.github_manager.get_purge_whitelist(gid)
+            cfg_wl = sorted(self.config_purge_whitelist)
+            db_only = sorted(db_wl - self.config_purge_whitelist)
+            lines = ["📋 大清洗白名单："]
+            lines.append(
+                f"• 后台配置白名单 ({len(cfg_wl)})：{', '.join(cfg_wl) if cfg_wl else '无'}"
+            )
+            lines.append(
+                f"• 群内动态白名单 ({len(db_only)})：{', '.join(db_only) if db_only else '无'}"
+            )
+            lines.append("• 群主与群管理员默认自动豁免")
+            yield event.plain_result("\n".join(lines))
+            return
+
+        target_qq = self._extract_target_qq(event, target)
+        if not target_qq:
+            yield event.plain_result(
+                "请指定目标 QQ，用法：/github whitelist <add|remove> <@群友 或 QQ号>"
+            )
+            return
+
+        if act in {"add", "添加"}:
+            await self.github_manager.add_purge_whitelist(target_qq, gid)
+            if gid:
+                await self._cancel_purge_for_user(gid, target_qq)
+            else:
+                await self._cancel_purge_for_qq_globally(target_qq)
+            yield event.plain_result(f"✅ 已将 {target_qq} 加入大清洗白名单。")
+            return
+
+        if act in {"remove", "删除"}:
+            removed = await self.github_manager.remove_purge_whitelist(target_qq, gid)
+            if removed:
+                requeued = False
+                if gid and event.get_platform_name() == "aiocqhttp":
+                    requeued = await self._requeue_user_into_active_purge(
+                        gid, target_qq, event.bot, event.get_platform_id()
+                    )
+                msg = f"✅ 已将 {target_qq} 从动态白名单移除。"
+                if requeued:
+                    msg += "（当前群大清洗进行中，已重新加入本轮验证倒计时）"
+                yield event.plain_result(msg)
+            elif gid and target_qq in await self.github_manager.get_purge_whitelist(""):
+                yield event.plain_result(
+                    f"⚠️ {target_qq} 位于全局动态白名单中，请在私聊中使用本命令移除。"
+                )
+            elif target_qq in self.config_purge_whitelist:
+                yield event.plain_result(
+                    f"⚠️ {target_qq} 位于后台配置的 purge_whitelist 中，请在 WebUI 配置页移除。"
+                )
+            else:
+                yield event.plain_result(f"ℹ️ {target_qq} 不在动态白名单中。")
+            return
+
+        yield event.plain_result(
+            "用法：/github whitelist <add|remove|list> [@群友|QQ]"
+        )
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @github_commands.command("purge", alias={"清洗", "大清洗"})
+    async def purge_command(
+        self, event: AstrMessageEvent, action: str = "status", duration: str = ""
+    ):
+        """大清洗模式：/github purge <start [时长]|stop|status>"""
+        if not await self._ensure_github_manager():
+            yield event.plain_result("GitHub管理器未初始化")
+            return
+
+        gid = str(event.get_group_id() or "")
+        if not gid:
+            yield event.plain_result("请在目标群聊中使用该命令。")
+            return
+
+        act = str(action or "status").strip().lower()
+
+        if act in {"status", "状态"}:
+            targets = await self.github_manager.get_purge_targets(gid)
+            if not targets:
+                yield event.plain_result("ℹ️ 当前本群没有进行中的大清洗任务。")
+                return
+            now = int(time.time())
+            earliest = min(int(t["deadline"]) for t in targets)
+            remaining = max(0, earliest - now)
+            yield event.plain_result(
+                f"🧹 本群大清洗进行中：当前共有 {len(targets)} 位成员待验证，"
+                f"最近一批将于 {_format_duration_zh(remaining)} 后到期。"
+            )
+            return
+
+        if act in {"stop", "停止"}:
+            targets = await self.github_manager.get_purge_targets(gid)
+            for row in targets:
+                key = (gid, str(row["qq_id"]))
+                task = self._purge_tasks.pop(key, None)
+                if task and not task.done():
+                    task.cancel()
+            cleared = await self.github_manager.clear_purge_targets(gid)
+            yield event.plain_result(
+                f"🛑 已停止本群大清洗模式，共取消 {cleared} 位成员的待踢出倒计时。"
+            )
+            return
+
+        if act not in {"start", "开始"}:
+            yield event.plain_result(
+                "用法：/github purge <start [时长，如 24h/30m/3600]|stop|status>"
+            )
+            return
+
+        if event.get_platform_name() != "aiocqhttp":
+            yield event.plain_result("当前平台不支持获取群成员列表。")
+            return
+
+        timeout_sec = self._parse_duration_seconds(duration, self.purge_timeout)
+        if timeout_sec is None:
+            yield event.plain_result(
+                "❌ 时长格式无效，请使用数字或带单位时长（如 300、30m、24h、3d）。"
+            )
+            return
+        bot = event.bot
+        platform_id = event.get_platform_id()
+        bot_id = str(event.get_self_id() or "")
+
+        try:
+            resp = await bot.api.call_action(
+                "get_group_member_list", group_id=int(gid)
+            )
+        except Exception as e:
+            yield event.plain_result(f"❌ 获取群成员列表失败：{e}")
+            return
+
+        members = resp if isinstance(resp, list) else (resp or {}).get("data", [])
+        if not isinstance(members, list):
+            yield event.plain_result("❌ 群成员列表格式异常，无法启动大清洗。")
+            return
+
+        policy = await self.get_group_policy(gid)
+        whitelist = await self._get_effective_purge_whitelist(gid)
+        bound_qqs = await self.github_manager.get_all_bound_qq_ids(
+            policy.repo if (policy.require_star and policy.repo) else None
+        )
+        deadline = int(time.time()) + timeout_sec
+        pending_targets: list[dict[str, Any]] = []
+
+        for m in members:
+            if not isinstance(m, dict):
+                continue
+            uid = str(m.get("user_id") or "").strip()
+            if not uid or uid == bot_id:
+                continue
+            role = str(m.get("role") or "member").lower()
+            if role in {"owner", "admin"}:
+                continue
+            if uid in whitelist or uid in bound_qqs:
+                continue
+            nickname = str(m.get("card") or m.get("nickname") or uid).strip()
+            pending_targets.append(
+                {
+                    "qq_id": uid,
+                    "nickname": nickname,
+                    "platform_id": platform_id,
+                    "deadline": deadline,
+                }
+            )
+
+        # Clear previous purge tasks for this group so re-starting replaces stale targets.
+        for key in [k for k in self._purge_tasks if k[0] == gid]:
+            old_task = self._purge_tasks.pop(key, None)
+            if old_task and not old_task.done():
+                old_task.cancel()
+        await self.github_manager.clear_purge_targets(gid)
+
+        if not pending_targets:
+            yield event.plain_result(
+                "✅ 扫描完成：本群所有非白名单成员均已完成 GitHub 验证，无需清洗。"
+            )
+            return
+
+        await self.github_manager.upsert_purge_targets(gid, pending_targets)
+        for item in pending_targets:
+            self._schedule_purge_target(
+                gid,
+                item["qq_id"],
+                item["nickname"],
+                platform_id,
+                deadline,
+            )
+
+        verify_guide = (
+            "请发送 /github oauth 获取验证链接完成本人 GitHub 绑定"
+            if self.verification_mode == "oauth"
+            else "请发送 /github bind <你的GitHub用户名> 完成验证绑定"
+        )
+        mention_token = "__PURGE_MENTIONS__"
+        notice = self._safe_format(
+            self.purge_notice_message,
+            count=len(pending_targets),
+            timeout=_format_duration_zh(timeout_sec),
+            verify_guide=verify_guide,
+            mentions=mention_token,
+        )
+        chain: list[Any] = []
+        if mention_token in notice:
+            before, _, after = notice.partition(mention_token)
+            if before:
+                chain.append(Plain(before))
+            for idx, item in enumerate(pending_targets[:20]):
+                if idx > 0:
+                    chain.append(Plain(" "))
+                chain.append(At(qq=str(item["qq_id"])))
+            if len(pending_targets) > 20:
+                chain.append(Plain(f" 等共 {len(pending_targets)} 人"))
+            if after:
+                chain.append(Plain(after))
+        else:
+            chain.append(Plain(notice))
+        yield event.chain_result(chain)
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @github_commands.command("sync")
@@ -2476,6 +2973,7 @@ class GitHubStarVerifyPlugin(Star):
                 github_username, uid, policy.repo, verified_via="at"
             )
         if bind_success:
+            await self._cancel_satisfied_purges_for_qq(uid)
             yield event.plain_result(
                 f"✅ 成功绑定GitHub用户 {github_username}（{_format_binding_scope(scope)}）！"
             )
@@ -2495,9 +2993,18 @@ class GitHubStarVerifyPlugin(Star):
         uid = str(event.get_sender_id())
         unbound_gh = await self.github_manager.unbind_qq_globally(uid)
         if unbound_gh:
-            yield event.plain_result(
-                f"✅ 已解绑 GitHub 用户 {unbound_gh}（全局生效）。"
-            )
+            active_targets = await self.github_manager.get_purge_targets()
+            active_gids = {str(t["group_id"]) for t in active_targets}
+            requeued_gids: list[str] = []
+            for active_gid in active_gids:
+                if await self._requeue_user_into_active_purge(
+                    active_gid, uid, event.bot, event.get_platform_id()
+                ):
+                    requeued_gids.append(active_gid)
+            msg = f"✅ 已解绑 GitHub 用户 {unbound_gh}（全局生效）。"
+            if requeued_gids:
+                msg += "\n⚠️ 注意：你所在的群正在进行大清洗，已重新将你加入本轮验证倒计时，请及时重新绑定。"
+            yield event.plain_result(msg)
         else:
             yield event.plain_result("你当前还没有绑定任何GitHub用户。")
 
@@ -2586,7 +3093,9 @@ class GitHubStarVerifyPlugin(Star):
 /github sync [仓库] - 同步GitHub Star用户数据（需配置 github_token）
 /github status - 查看插件状态
 /github pending - 查看当前待验证成员
-/github test-oauth - 测试 Cloudflare Worker OAuth 服务连通性"""
+/github test-oauth - 测试 Cloudflare Worker OAuth 服务连通性
+/github purge <start [时长]|stop|status> - 开启/停止/查看大清洗模式（别名：清洗 / 大清洗）
+/github whitelist <add|remove|list> [@群友|QQ] - 管理大清洗白名单（别名：wl / 白名单）"""
 
         yield event.plain_result(help_msg)
 

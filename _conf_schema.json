@@ -199,5 +199,29 @@
     "type": "string",
     "default": "{at_user} 验证失败：请提供有效的GitHub用户名。格式：@机器人 GitHub用户名",
     "hint": "用户输入格式错误时的提示，支持变量：{at_user}"
+  },
+  "purge_whitelist": {
+    "description": "大清洗白名单（QQ号列表）",
+    "type": "list",
+    "default": [],
+    "hint": "大清洗模式下豁免验证的 QQ 号列表（每行一个 QQ 号）；群主与群管理员默认自动豁免，也可通过 /github whitelist 命令动态增删"
+  },
+  "purge_timeout": {
+    "description": "大清洗默认验证时限（秒）",
+    "type": "int",
+    "default": 86400,
+    "hint": "发起大清洗时若未指定时长，默认给予的验证时限（秒），默认 86400 秒（24 小时），最小 60 秒"
+  },
+  "purge_notice_message": {
+    "description": "大清洗开始通知消息",
+    "type": "string",
+    "default": "⚠️ 本群已开启大清洗模式：以下 {count} 位未验证成员需在 {timeout} 内完成 GitHub 身份验证，逾期将被移出群聊。\n{verify_guide}\n{mentions}",
+    "hint": "大清洗开始时在群内发送的通知模板，支持变量：{count}, {timeout}, {verify_guide}, {mentions}"
+  },
+  "purge_kick_message": {
+    "description": "大清洗超时踢出消息",
+    "type": "string",
+    "default": "{member_name}（{qq_id}）因在大清洗时限内未完成 GitHub 身份验证，已被移出群聊。",
+    "hint": "大清洗到期踢出成员时的群内通知模板，支持变量：{member_name}, {qq_id}"
   }
 }

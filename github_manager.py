@@ -87,6 +87,31 @@ async def init_database(db_path: Path | None = None):
             )
         """)
 
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS purge_whitelist (
+                group_id TEXT NOT NULL DEFAULT '',
+                qq_id TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (group_id, qq_id)
+            )
+        """)
+
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS purge_targets (
+                group_id TEXT NOT NULL,
+                qq_id TEXT NOT NULL,
+                nickname TEXT NOT NULL DEFAULT '',
+                platform_id TEXT NOT NULL DEFAULT '',
+                deadline INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (group_id, qq_id)
+            )
+        """)
+        await conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_purge_targets_deadline
+            ON purge_targets(deadline)
+        """)
+
         # Seamlessly migrate older group_settings tables that lacked enabled/repo columns.
         async with conn.execute("PRAGMA table_info(group_settings)") as cursor:
             existing_cols = {row[1] for row in await cursor.fetchall()}
@@ -1277,6 +1302,178 @@ class MultiRepoGitHubStarManager:
         bound_repos.extend(others)
 
         return bound_repos
+
+    async def get_all_bound_qq_ids(self, repo: str | None = None) -> set[str]:
+        """Return all QQ IDs bound globally, or bound and starred for a specific repo."""
+        async with aiosqlite.connect(self.db_path) as conn:
+            if repo and _is_real_repo(repo):
+                cursor = await conn.execute(
+                    """
+                    SELECT DISTINCT u.qq_id
+                    FROM user_bindings u
+                    INNER JOIN github_stars s
+                        ON LOWER(s.github_id) = u.github_id_lower
+                    WHERE u.qq_id != '' AND s.repo = ?
+                    """,
+                    (repo,),
+                )
+            else:
+                cursor = await conn.execute(
+                    "SELECT qq_id FROM user_bindings WHERE qq_id != ''"
+                )
+            rows = await cursor.fetchall()
+        return {str(row[0]).strip() for row in rows if row and row[0]}
+
+    async def add_purge_whitelist(self, qq_id: str, group_id: str = "") -> bool:
+        """Add a QQ ID to the purge whitelist (global when group_id is empty)."""
+        qq = str(qq_id or "").strip()
+        gid = str(group_id or "").strip()
+        if not qq:
+            return False
+        now = int(time.time())
+        async with aiosqlite.connect(self.db_path) as conn:
+            await conn.execute(
+                """
+                INSERT INTO purge_whitelist (group_id, qq_id, created_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(group_id, qq_id) DO NOTHING
+                """,
+                (gid, qq, now),
+            )
+            await conn.commit()
+        return True
+
+    async def remove_purge_whitelist(self, qq_id: str, group_id: str = "") -> bool:
+        """Remove a QQ ID from the purge whitelist for the exact scope (group or global)."""
+        qq = str(qq_id or "").strip()
+        gid = str(group_id or "").strip()
+        if not qq:
+            return False
+        async with aiosqlite.connect(self.db_path) as conn:
+            cursor = await conn.execute(
+                "DELETE FROM purge_whitelist WHERE group_id = ? AND qq_id = ?",
+                (gid, qq),
+            )
+            await conn.commit()
+            return cursor.rowcount > 0
+
+    async def get_purge_whitelist(self, group_id: str = "") -> set[str]:
+        """Return whitelisted QQ IDs (global + optional group-specific)."""
+        gid = str(group_id or "").strip()
+        async with aiosqlite.connect(self.db_path) as conn:
+            if gid:
+                cursor = await conn.execute(
+                    "SELECT qq_id FROM purge_whitelist WHERE group_id = '' OR group_id = ?",
+                    (gid,),
+                )
+            else:
+                cursor = await conn.execute(
+                    "SELECT qq_id FROM purge_whitelist WHERE group_id = ''"
+                )
+            rows = await cursor.fetchall()
+        return {str(row[0]).strip() for row in rows if row and row[0]}
+
+    async def upsert_purge_targets(
+        self, group_id: str, targets: list[dict[str, Any]]
+    ) -> int:
+        """Insert or update purge targets for a group."""
+        gid = str(group_id or "").strip()
+        if not gid or not targets:
+            return 0
+        now = int(time.time())
+        rows: list[tuple[str, str, str, str, int, int]] = []
+        for item in targets:
+            qq = str(item.get("qq_id", "")).strip()
+            if not qq:
+                continue
+            nickname = str(item.get("nickname", "") or qq)
+            platform_id = str(item.get("platform_id", "") or "")
+            deadline = int(item.get("deadline", now))
+            rows.append((gid, qq, nickname, platform_id, deadline, now))
+        if not rows:
+            return 0
+        async with aiosqlite.connect(self.db_path) as conn:
+            await conn.executemany(
+                """
+                INSERT INTO purge_targets
+                    (group_id, qq_id, nickname, platform_id, deadline, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(group_id, qq_id) DO UPDATE SET
+                    nickname = excluded.nickname,
+                    platform_id = excluded.platform_id,
+                    deadline = excluded.deadline
+                """,
+                rows,
+            )
+            await conn.commit()
+        return len(rows)
+
+    async def get_purge_targets(
+        self, group_id: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Return active purge targets, optionally filtered by group_id."""
+        async with aiosqlite.connect(self.db_path) as conn:
+            conn.row_factory = aiosqlite.Row
+            if group_id is not None:
+                cursor = await conn.execute(
+                    """
+                    SELECT group_id, qq_id, nickname, platform_id, deadline, created_at
+                    FROM purge_targets
+                    WHERE group_id = ?
+                    ORDER BY deadline ASC
+                    """,
+                    (str(group_id).strip(),),
+                )
+            else:
+                cursor = await conn.execute(
+                    """
+                    SELECT group_id, qq_id, nickname, platform_id, deadline, created_at
+                    FROM purge_targets
+                    ORDER BY deadline ASC
+                    """
+                )
+            rows = await cursor.fetchall()
+        return [dict(row) for row in rows]
+
+    async def remove_purge_target(self, group_id: str, qq_id: str) -> bool:
+        """Remove a single user from purge_targets."""
+        gid = str(group_id or "").strip()
+        qq = str(qq_id or "").strip()
+        if not gid or not qq:
+            return False
+        async with aiosqlite.connect(self.db_path) as conn:
+            cursor = await conn.execute(
+                "DELETE FROM purge_targets WHERE group_id = ? AND qq_id = ?",
+                (gid, qq),
+            )
+            await conn.commit()
+            return cursor.rowcount > 0
+
+    async def remove_purge_target_for_qq(self, qq_id: str) -> int:
+        """Remove a user from purge_targets across all groups."""
+        qq = str(qq_id or "").strip()
+        if not qq:
+            return 0
+        async with aiosqlite.connect(self.db_path) as conn:
+            cursor = await conn.execute(
+                "DELETE FROM purge_targets WHERE qq_id = ?",
+                (qq,),
+            )
+            await conn.commit()
+            return cursor.rowcount
+
+    async def clear_purge_targets(self, group_id: str) -> int:
+        """Clear all purge targets for a group."""
+        gid = str(group_id or "").strip()
+        if not gid:
+            return 0
+        async with aiosqlite.connect(self.db_path) as conn:
+            cursor = await conn.execute(
+                "DELETE FROM purge_targets WHERE group_id = ?",
+                (gid,),
+            )
+            await conn.commit()
+            return cursor.rowcount
 
     async def close(self):
         """Close the shared HTTP client."""
