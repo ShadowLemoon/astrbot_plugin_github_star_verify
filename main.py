@@ -2286,9 +2286,10 @@ class GitHubStarVerifyPlugin(Star):
             )
             return
 
-        if act not in {"start", "开始"}:
+        is_preview = act in {"preview", "预览"}
+        if not is_preview and act not in {"start", "开始"}:
             yield event.plain_result(
-                "用法：/github purge <start [时长，如 24h/30m/3600]|stop|status>"
+                "用法：/github purge <preview|start [时长，如 24h/30m/3600]|stop|status>"
             )
             return
 
@@ -2296,12 +2297,15 @@ class GitHubStarVerifyPlugin(Star):
             yield event.plain_result("当前平台不支持获取群成员列表。")
             return
 
-        timeout_sec = self._parse_duration_seconds(duration, self.purge_timeout)
-        if timeout_sec is None:
-            yield event.plain_result(
-                "❌ 时长格式无效，请使用数字或带单位时长（如 300、30m、24h、3d）。"
-            )
-            return
+        timeout_sec = self.purge_timeout
+        if not is_preview:
+            parsed_timeout = self._parse_duration_seconds(duration, self.purge_timeout)
+            if parsed_timeout is None:
+                yield event.plain_result(
+                    "❌ 时长格式无效，请使用数字或带单位时长（如 300、30m、24h、3d）。"
+                )
+                return
+            timeout_sec = parsed_timeout
         bot = event.bot
         platform_id = event.get_platform_id()
         bot_id = str(event.get_self_id() or "")
@@ -2347,6 +2351,26 @@ class GitHubStarVerifyPlugin(Star):
                     "deadline": deadline,
                 }
             )
+
+        if is_preview:
+            if not pending_targets:
+                yield event.plain_result(
+                    "✅ 预览完成：本群所有非白名单成员均已完成 GitHub 验证，暂无待清洗成员。"
+                )
+                return
+            preview_lines = [
+                f"👀 大清洗预览（未启动）：共 {len(pending_targets)} 位成员待验证"
+            ]
+            for idx, item in enumerate(pending_targets[:30], start=1):
+                preview_lines.append(
+                    f"{idx}. {item['nickname']}（{item['qq_id']}）"
+                )
+            if len(pending_targets) > 30:
+                preview_lines.append(
+                    f"……其余 {len(pending_targets) - 30} 人已省略"
+                )
+            yield event.plain_result("\n".join(preview_lines))
+            return
 
         # Clear previous purge tasks for this group so re-starting replaces stale targets.
         for key in [k for k in self._purge_tasks if k[0] == gid]:
@@ -3241,7 +3265,7 @@ class GitHubStarVerifyPlugin(Star):
 /github check <@群友|QQ> - 查询指定成员的绑定与验证状态（别名：查验 / 查询）
 /github pending - 查看当前待验证成员
 /github test-oauth - 测试 Cloudflare Worker OAuth 服务连通性
-/github purge <start [时长]|stop|status> - 开启/停止/查看大清洗模式（别名：清洗 / 大清洗）
+/github purge <preview|start [时长]|stop|status> - 预览/开启/停止/查看大清洗模式（别名：清洗 / 大清洗）
 /github whitelist <add|remove|list> [@群友|QQ] - 管理大清洗白名单（别名：wl / 白名单）"""
 
         yield event.plain_result(help_msg)
