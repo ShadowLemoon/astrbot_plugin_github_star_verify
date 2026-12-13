@@ -3008,6 +3008,68 @@ class GitHubStarVerifyPlugin(Star):
         else:
             yield event.plain_result("你当前还没有绑定任何GitHub用户。")
 
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @github_commands.command("check", alias={"查验", "查询", "checkuser"})
+    async def check_user_status_command(
+        self, event: AstrMessageEvent, target: str = ""
+    ):
+        """管理员通过 @群友 或 QQ 号查询其验证与绑定状态"""
+        if event.get_platform_name() != "aiocqhttp":
+            return
+
+        if not await self._ensure_github_manager():
+            yield event.plain_result("GitHub管理器未初始化。")
+            return
+
+        target_qq = self._extract_target_qq(event, target)
+        if not target_qq:
+            yield event.plain_result(
+                "请指定目标成员，用法：/github check <@群友 或 QQ号>"
+            )
+            return
+
+        group_id = event.get_group_id()
+        gid = str(group_id) if group_id else ""
+        binding = await self.github_manager.get_binding_info_for_qq(target_qq)
+        policy = await self.get_group_policy(group_id)
+
+        lines = [f"🔍 成员 {target_qq} 的验证状态："]
+        if binding:
+            via_map = {
+                "oauth": "GitHub OAuth",
+                "at": "@验证",
+                "legacy": "历史绑定",
+            }
+            via_label = via_map.get(binding["verified_via"], binding["verified_via"])
+            lines.append(
+                f"👤 已绑定 GitHub: {binding['github_id']}（方式: {via_label}）"
+            )
+        else:
+            lines.append("👤 GitHub 绑定: ❌ 未绑定")
+
+        if gid:
+            if policy.enabled:
+                current_binding = await self.github_manager.is_qq_bound_to_repo(
+                    target_qq, policy.binding_scope
+                )
+                label = _format_binding_scope(policy.binding_scope)
+                if current_binding:
+                    lines.append(f"🎯 当前群 ({label}): ✅ 已通过 ({current_binding})")
+                else:
+                    lines.append(f"🎯 当前群 ({label}): ⚠️ 尚未通过")
+            else:
+                lines.append(f"🎯 当前群 ({gid}): 未启用验证")
+
+            wl = await self._get_effective_purge_whitelist(gid)
+            if target_qq in wl:
+                lines.append("🛡️ 大清洗白名单: ✅ 在白名单中")
+            if (gid, target_qq) in self._purge_tasks:
+                lines.append("🧹 大清洗倒计时: ⏳ 待验证（进行中）")
+            if (gid, target_qq) in self.oauth_user_sid or self.pending.get(target_qq) == gid:
+                lines.append("⏳ 入群/主动验证: 进行中")
+
+        yield event.plain_result("\n".join(lines))
+
     @github_commands.command("mystatus", alias={"状态"})
     async def user_status_command(self, event: AstrMessageEvent):
         """查看自己的绑定状态"""
@@ -3092,6 +3154,7 @@ class GitHubStarVerifyPlugin(Star):
 /github bypass <@群友|QQ> - 手动放行成员并解除禁言（别名：unban / 放行 / 解禁）
 /github sync [仓库] - 同步GitHub Star用户数据（需配置 github_token）
 /github status - 查看插件状态
+/github check <@群友|QQ> - 查询指定成员的绑定与验证状态（别名：查验 / 查询）
 /github pending - 查看当前待验证成员
 /github test-oauth - 测试 Cloudflare Worker OAuth 服务连通性
 /github purge <start [时长]|stop|status> - 开启/停止/查看大清洗模式（别名：清洗 / 大清洗）
