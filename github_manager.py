@@ -78,6 +78,19 @@ async def init_database(db_path: Path | None = None):
         """)
 
         await conn.execute("""
+            CREATE TABLE IF NOT EXISTS at_pending_verifications (
+                group_id TEXT NOT NULL,
+                qq_id TEXT NOT NULL,
+                repo TEXT NOT NULL DEFAULT '',
+                nickname TEXT NOT NULL DEFAULT '',
+                platform_id TEXT NOT NULL DEFAULT '',
+                expires_at INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (group_id, qq_id)
+            )
+        """)
+
+        await conn.execute("""
             CREATE TABLE IF NOT EXISTS group_settings (
                 group_id TEXT PRIMARY KEY,
                 enabled INTEGER NOT NULL DEFAULT 1,
@@ -1136,6 +1149,24 @@ class MultiRepoGitHubStarManager:
             logger.error(f"[GitHub Star Verify] 加载活跃 OAuth 会话失败: {e}")
             return []
 
+    async def get_all_oauth_sessions(self) -> list[dict[str, Any]]:
+        """Load all persisted OAuth sessions without pruning expired ones.
+
+        Used on plugin startup/reload so expired-during-downtime sessions can
+        still run a final Worker poll and timeout cleanup.
+        """
+        try:
+            async with aiosqlite.connect(self.db_path) as conn:
+                conn.row_factory = aiosqlite.Row
+                async with conn.execute(
+                    "SELECT * FROM oauth_sessions ORDER BY created_at ASC"
+                ) as cursor:
+                    rows = await cursor.fetchall()
+                    return [dict(row) for row in rows]
+        except Exception as e:
+            logger.error(f"[GitHub Star Verify] 加载全部 OAuth 会话失败: {e}")
+            return []
+
     async def delete_oauth_session(self, sid: str) -> bool:
         """Delete a single OAuth session by sid."""
         try:
@@ -1168,6 +1199,79 @@ class MultiRepoGitHubStarManager:
         except Exception as e:
             logger.warning(f"[GitHub Star Verify] 删除用户 OAuth 会话失败: {e}")
             return []
+
+    # --- Legacy @-mode pending verification persistence ---
+
+    async def save_at_pending(
+        self,
+        *,
+        group_id: str,
+        qq_id: str,
+        repo: str,
+        nickname: str,
+        platform_id: str,
+        expires_at: int,
+    ) -> bool:
+        """Persist an active @-mode pending verification across plugin reloads."""
+        now = int(time.time())
+        try:
+            async with aiosqlite.connect(self.db_path) as conn:
+                await conn.execute(
+                    """
+                    INSERT OR REPLACE INTO at_pending_verifications (
+                        group_id, qq_id, repo, nickname, platform_id, expires_at, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        str(group_id),
+                        str(qq_id),
+                        repo or "",
+                        nickname or str(qq_id),
+                        platform_id or "",
+                        int(expires_at),
+                        now,
+                    ),
+                )
+                await conn.commit()
+                return True
+        except Exception as e:
+            logger.error(f"[GitHub Star Verify] 保存 @验证待处理状态失败: {e}")
+            return False
+
+    async def get_at_pending(self) -> list[dict[str, Any]]:
+        """Load all persisted @-mode pending verifications."""
+        try:
+            async with aiosqlite.connect(self.db_path) as conn:
+                conn.row_factory = aiosqlite.Row
+                async with conn.execute(
+                    "SELECT * FROM at_pending_verifications ORDER BY created_at ASC"
+                ) as cursor:
+                    rows = await cursor.fetchall()
+                    return [dict(row) for row in rows]
+        except Exception as e:
+            logger.error(f"[GitHub Star Verify] 加载 @验证待处理状态失败: {e}")
+            return []
+
+    async def delete_at_pending(self, group_id: str, qq_id: str) -> bool:
+        """Delete a persisted @-mode pending verification."""
+        try:
+            async with aiosqlite.connect(self.db_path) as conn:
+                if group_id:
+                    cursor = await conn.execute(
+                        "DELETE FROM at_pending_verifications WHERE group_id = ? AND qq_id = ?",
+                        (str(group_id), str(qq_id)),
+                    )
+                else:
+                    cursor = await conn.execute(
+                        "DELETE FROM at_pending_verifications WHERE qq_id = ?",
+                        (str(qq_id),),
+                    )
+                await conn.commit()
+                return cursor.rowcount > 0
+        except Exception as e:
+            logger.warning(f"[GitHub Star Verify] 删除 @验证待处理状态失败: {e}")
+            return False
 
     # --- Per-group settings persistence ---
 

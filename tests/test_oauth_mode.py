@@ -6,11 +6,11 @@ import json
 import logging
 import subprocess
 import sys
+import time
 import types
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
-from urllib.parse import parse_qs, urlparse
 
 import pytest
 
@@ -44,7 +44,7 @@ def _install_astrbot_stubs() -> None:
         @staticmethod
         def command_group(*_args, **_kwargs):
             def _decorator(fn):
-                fn.command = lambda *_a, **_k: (lambda sub: sub)
+                fn.command = lambda *_a, **_k: lambda sub: sub
                 return fn
 
             return _decorator
@@ -67,10 +67,16 @@ def _install_astrbot_stubs() -> None:
     star_mod.Star = _StarStub
     star_mod.StarTools = _StarToolsStub
 
+    mc_mod = types.ModuleType("astrbot.api.message_components")
+    mc_mod.At = type("At", (), {})
+    mc_mod.Image = type("Image", (), {})
+    mc_mod.Plain = type("Plain", (), {})
+
     sys.modules["astrbot"] = astrbot_mod
     sys.modules["astrbot.api"] = api_mod
     sys.modules["astrbot.api.event"] = event_mod
     sys.modules["astrbot.api.star"] = star_mod
+    sys.modules["astrbot.api.message_components"] = mc_mod
 
 
 def _load_plugin_modules():
@@ -199,9 +205,7 @@ def make_plugin(
         db_path=tmp_path / "test_stars.db",
     )
     # Keep existing unit tests offline and deterministic; dedicated test exercises real HTTP check.
-    plugin._check_github_user_exists = AsyncMock(
-        side_effect=lambda u: ("exists", u)
-    )
+    plugin._check_github_user_exists = AsyncMock(side_effect=lambda u: ("exists", u))
     return plugin
 
 
@@ -283,7 +287,9 @@ def test_oauth_token_sign_verify_and_worker_interop():
 def test_extract_github_from_join_comment(tmp_path: Path):
     plugin = make_plugin(tmp_path, FakeBotAPI())
     assert (
-        plugin._extract_github_from_join_comment("问题：你的GitHub用户名？\n答案：Octo-Cat1")
+        plugin._extract_github_from_join_comment(
+            "问题：你的GitHub用户名？\n答案：Octo-Cat1"
+        )
         == "Octo-Cat1"
     )
     assert (
@@ -292,8 +298,12 @@ def test_extract_github_from_join_comment(tmp_path: Path):
     )
     assert plugin._extract_github_from_join_comment("@octocat") == "octocat"
     assert plugin._extract_github_from_join_comment("octocat") == "octocat"
-    assert plugin._extract_github_from_join_comment("问题：填GitHub\n答案：你好世界") == ""
-    assert plugin._extract_github_from_join_comment("https://github.com/owner/repo") == ""
+    assert (
+        plugin._extract_github_from_join_comment("问题：填GitHub\n答案：你好世界") == ""
+    )
+    assert (
+        plugin._extract_github_from_join_comment("https://github.com/owner/repo") == ""
+    )
 
 
 @pytest.mark.asyncio
@@ -361,9 +371,7 @@ async def test_oauth_join_request_mute_poll_unmute_and_bind(tmp_path: Path):
     await plugin.handle_event(join_evt)
 
     ban_calls = [
-        c
-        for c in bot_api.calls
-        if c[0] == "set_group_ban" and c[1]["user_id"] == 20002
+        c for c in bot_api.calls if c[0] == "set_group_ban" and c[1]["user_id"] == 20002
     ]
     assert len(ban_calls) == 1
     assert ban_calls[0][1]["duration"] == 43200  # 12 hours default
@@ -640,7 +648,12 @@ async def test_reject_repo_or_owner_name_in_join_request_and_admin_resend_bypass
 
     # Admin runs /github resend 50010 -> replaces session with expected_github_id == "".
     admin_evt = FakeEvent(
-        {"post_type": "message", "message_type": "group", "group_id": 123456, "message": []},
+        {
+            "post_type": "message",
+            "message_type": "group",
+            "group_id": 123456,
+            "message": [],
+        },
         bot_api,
         sender_id="88888",
     )
@@ -859,7 +872,9 @@ async def test_left_group_member_handled_by_decrease_resend_pending_and_callback
     replies = [r async for r in plugin.resend_oauth_command(admin_evt, "70002")]
     assert any("已不在本群" in r for r in replies)
     assert ("123456", "70002") not in plugin.oauth_user_sid
-    assert sum(1 for c in bot_api.calls if c[0] == "send_group_msg") == send_count_before
+    assert (
+        sum(1 for c in bot_api.calls if c[0] == "send_group_msg") == send_count_before
+    )
 
     # 3. User 70003 joins and leaves silently -> /github pending auto-prunes ghost session.
     await plugin.handle_event(
@@ -1368,3 +1383,224 @@ async def test_join_request_rejects_nonexistent_and_org_github_accounts(tmp_path
     )
 
     await plugin.terminate()
+
+
+@pytest.mark.asyncio
+async def test_oauth_pending_survives_plugin_reload(tmp_path: Path):
+    """Pending OAuth sessions must survive terminate() + fresh initialize() reload."""
+    bot_api = FakeBotAPI()
+    plugin1 = make_plugin(tmp_path, bot_api, mode="oauth")
+    plugin1.oauth_client.poll_sessions = AsyncMock(return_value={})
+    plugin1.oauth_client.ack_sessions = AsyncMock(return_value=True)
+    await plugin1.github_manager.init_database()
+    await plugin1.initialize()
+
+    # User joins group -> muted and pending OAuth session persisted.
+    await plugin1.handle_event(
+        FakeEvent(
+            {
+                "post_type": "notice",
+                "notice_type": "group_increase",
+                "group_id": 123456,
+                "user_id": 92001,
+            },
+            bot_api,
+        )
+    )
+    assert len(plugin1.oauth_pending) == 1
+    sid = next(iter(plugin1.oauth_pending.keys()))
+
+    # Simulate plugin reload: terminate old instance.
+    await plugin1.terminate()
+
+    # Regression check: cancelled timeout task must NOT delete oauth_sessions from SQLite!
+    persisted = await plugin1.github_manager.get_all_oauth_sessions()
+    assert len(persisted) == 1
+    assert persisted[0]["sid"] == sid
+
+    # Fresh plugin instance loads the same SQLite DB and initializes.
+    plugin2 = make_plugin(tmp_path, bot_api, mode="oauth")
+    plugin2.oauth_client.poll_sessions = AsyncMock(return_value={})
+    plugin2.oauth_client.ack_sessions = AsyncMock(return_value=True)
+    await plugin2.initialize()
+
+    assert sid in plugin2.oauth_pending
+    assert plugin2.oauth_user_sid[("123456", "92001")] == sid
+    assert sid in plugin2.oauth_timeout_tasks
+    assert plugin2.oauth_poll_task is not None and not plugin2.oauth_poll_task.done()
+
+    # /github pending reports the restored session.
+    admin_evt = FakeEvent(
+        {
+            "post_type": "message",
+            "message_type": "group",
+            "group_id": 123456,
+            "user_id": 10001,
+        },
+        bot_api,
+    )
+    admin_evt.plain_result = lambda msg: msg
+    replies = [r async for r in plugin2.pending_command(admin_evt)]
+    assert any("92001" in r for r in replies)
+
+    # Worker returns verified result after reload -> completes binding & unmutes.
+    session = plugin2.oauth_pending[sid]
+    ok = await plugin2._complete_oauth_verification(
+        session,
+        {
+            "sid": sid,
+            "qq": "92001",
+            "gid": "123456",
+            "repo": "AstrBotDevs/AstrBot",
+            "github_login": "reload-survivor",
+        },
+    )
+    assert ok is True
+    assert sid not in plugin2.oauth_pending
+    assert await plugin2.github_manager.get_all_oauth_sessions() == []
+    assert (
+        await plugin2.github_manager.get_github_id_for_qq("92001") == "reload-survivor"
+    )
+    assert any(
+        a == "set_group_ban" and p["user_id"] == 92001 and p["duration"] == 0
+        for a, p in bot_api.calls
+    )
+
+    await plugin2.terminate()
+
+
+@pytest.mark.asyncio
+async def test_oauth_expired_during_downtime_polls_then_completes_or_kicks(
+    tmp_path: Path,
+):
+    """Sessions expiring while offline should still poll Worker once before kicking."""
+    bot_api = FakeBotAPI()
+    plugin = make_plugin(tmp_path, bot_api, mode="oauth")
+    plugin._bot_wait_retries = 0
+    await plugin.github_manager.init_database()
+
+    past_exp = int(time.time()) - 30
+    # User 93001 actually completed OAuth before/during downtime.
+    await plugin.github_manager.save_oauth_session(
+        sid="sid-verified-offline",
+        qq_id="93001",
+        group_id="123456",
+        repo="AstrBotDevs/AstrBot",
+        expected_github_id="",
+        nickname="VerifiedOffline",
+        platform_id="default_aiocqhttp",
+        is_join_verify=True,
+        expires_at=past_exp,
+    )
+    # User 93002 never verified and expired during downtime.
+    await plugin.github_manager.save_oauth_session(
+        sid="sid-expired-offline",
+        qq_id="93002",
+        group_id="123456",
+        repo="AstrBotDevs/AstrBot",
+        expected_github_id="",
+        nickname="ExpiredOffline",
+        platform_id="default_aiocqhttp",
+        is_join_verify=True,
+        expires_at=past_exp,
+    )
+
+    async def fake_poll(sids: list[str]) -> dict:
+        if "sid-verified-offline" in sids:
+            return {
+                "sid-verified-offline": {
+                    "sid": "sid-verified-offline",
+                    "qq": "93001",
+                    "gid": "123456",
+                    "repo": "AstrBotDevs/AstrBot",
+                    "github_login": "verified-while-down",
+                }
+            }
+        return {}
+
+    plugin.oauth_client.poll_sessions = AsyncMock(side_effect=fake_poll)
+    plugin.oauth_client.ack_sessions = AsyncMock(return_value=True)
+
+    await plugin.initialize()
+    # Let the restored already-expired timeout tasks run to completion.
+    tasks = list(plugin.oauth_timeout_tasks.values())
+    assert len(tasks) == 2
+    await asyncio.gather(*tasks)
+
+    # 93001 was verified & unmuted (NOT kicked, NOT self-cancelled).
+    assert (
+        await plugin.github_manager.get_github_id_for_qq("93001")
+        == "verified-while-down"
+    )
+    assert any(
+        a == "set_group_ban" and p["user_id"] == 93001 and p["duration"] == 0
+        for a, p in bot_api.calls
+    )
+    assert not any(
+        a == "set_group_kick" and p["user_id"] == 93001 for a, p in bot_api.calls
+    )
+
+    # 93002 was kicked directly and DB row cleaned up.
+    assert any(
+        a == "set_group_kick" and p["user_id"] == 93002 for a, p in bot_api.calls
+    )
+    assert await plugin.github_manager.get_all_oauth_sessions() == []
+
+    await plugin.terminate()
+
+
+@pytest.mark.asyncio
+async def test_at_mode_pending_survives_plugin_reload(tmp_path: Path):
+    """Legacy @-mode pending state should also persist across plugin reload."""
+    bot_api = FakeBotAPI()
+    plugin1 = make_plugin(tmp_path, bot_api, mode="at")
+    await plugin1.github_manager.init_database()
+    await plugin1.initialize()
+
+    await plugin1.handle_event(
+        FakeEvent(
+            {
+                "post_type": "notice",
+                "notice_type": "group_increase",
+                "group_id": 123456,
+                "user_id": 94001,
+            },
+            bot_api,
+        )
+    )
+    assert plugin1.pending.get("94001") == "123456"
+    assert len(await plugin1.github_manager.get_at_pending()) == 1
+
+    await plugin1.terminate()
+    # Must still be in SQLite after terminate().
+    assert len(await plugin1.github_manager.get_at_pending()) == 1
+
+    plugin2 = make_plugin(tmp_path, bot_api, mode="at")
+    await plugin2.initialize()
+    assert plugin2.pending.get("94001") == "123456"
+    assert "94001" in plugin2.timeout_tasks
+
+    # User completes @-mode verification after reload.
+    await plugin2.github_manager.record_stargazer("at-survivor", "AstrBotDevs/AstrBot")
+    verify_evt = FakeEvent(
+        {
+            "post_type": "message",
+            "message_type": "group",
+            "group_id": 123456,
+            "user_id": 94001,
+            "message": [
+                {"type": "at", "data": {"qq": "99999"}},
+                {"type": "text", "data": {"text": " at-survivor"}},
+            ],
+        },
+        bot_api,
+        sender_id="94001",
+        message_str="at-survivor",
+    )
+    await plugin2.handle_event(verify_evt)
+
+    assert "94001" not in plugin2.pending
+    assert await plugin2.github_manager.get_at_pending() == []
+    assert await plugin2.github_manager.get_github_id_for_qq("94001") == "at-survivor"
+
+    await plugin2.terminate()

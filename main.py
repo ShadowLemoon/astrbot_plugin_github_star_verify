@@ -269,6 +269,9 @@ class GitHubStarVerifyPlugin(Star):
         self._homepage_sem = asyncio.Semaphore(2)
         self._bg_tasks: set[asyncio.Task] = set()
         self._join_notice_cache: dict[tuple[str, str], dict[str, Any]] = {}
+        self._shutting_down = False
+        self._bot_wait_retries = 3
+        self._bot_wait_interval = 15
 
         # Managers
         self.github_manager: MultiRepoGitHubStarManager | None = None
@@ -457,30 +460,55 @@ class GitHubStarVerifyPlugin(Star):
                 return platform.get_client()
         return None
 
+    async def _wait_for_bot_client(self, platform_id: str = "") -> Any | None:
+        """Return an aiocqhttp client, retrying briefly during cold startup."""
+        bot = self._get_bot_client(platform_id)
+        if bot is not None:
+            return bot
+        for _ in range(self._bot_wait_retries):
+            if self._shutting_down:
+                return None
+            await asyncio.sleep(self._bot_wait_interval)
+            bot = self._get_bot_client(platform_id)
+            if bot is not None:
+                return bot
+        return None
+
     async def initialize(self):
         """AstrBot plugin startup hook."""
+        self._shutting_down = False
         if await self._ensure_github_manager():
             await self.github_manager.cleanup_expired_join_requests()
             if self.verification_mode == "oauth" and self.oauth_client.is_configured():
                 await self._restore_oauth_sessions()
+            if self.verification_mode == "at":
+                await self._restore_at_pending()
             await self._restore_purge_targets()
 
     async def terminate(self):
         """AstrBot plugin shutdown hook."""
+        self._shutting_down = True
+        tasks: list[asyncio.Task] = []
         if self.oauth_poll_task and not self.oauth_poll_task.done():
-            self.oauth_poll_task.cancel()
-        for task in list(self.timeout_tasks.values()):
-            if not task.done():
-                task.cancel()
-        for task in list(self.oauth_timeout_tasks.values()):
-            if not task.done():
-                task.cancel()
-        for task in list(self._purge_tasks.values()):
-            if not task.done():
-                task.cancel()
+            tasks.append(self.oauth_poll_task)
+        for mapping in (
+            self.timeout_tasks,
+            self.oauth_timeout_tasks,
+            self._purge_tasks,
+        ):
+            for task in list(mapping.values()):
+                if not task.done():
+                    tasks.append(task)
         for task in list(self._bg_tasks):
             if not task.done():
-                task.cancel()
+                tasks.append(task)
+
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+        self.oauth_poll_task = None
         self.timeout_tasks.clear()
         self.oauth_timeout_tasks.clear()
         self._purge_tasks.clear()
@@ -511,14 +539,13 @@ class GitHubStarVerifyPlugin(Star):
         return True
 
     async def _restore_oauth_sessions(self):
-        """Restore unexpired OAuth sessions after a plugin restart."""
+        """Restore persisted OAuth sessions after a plugin restart or reload."""
         if not self.github_manager:
             return
-        sessions = await self.github_manager.get_active_oauth_sessions()
+        sessions = await self.github_manager.get_all_oauth_sessions()
         if not sessions:
             return
 
-        now = int(time.time())
         restored = 0
         for row in sessions:
             session = PendingOAuthSession(
@@ -532,10 +559,18 @@ class GitHubStarVerifyPlugin(Star):
                 is_join_verify=bool(row.get("is_join_verify", 1)),
                 expires_at=int(row["expires_at"]),
             )
-            if session.expires_at <= now:
-                continue
+            key = (session.group_id, session.qq_id)
+            prev_sid = self.oauth_user_sid.get(key)
+            if prev_sid and prev_sid != session.sid:
+                # Keep the newer row when duplicate sessions exist for the same member.
+                self.oauth_pending.pop(prev_sid, None)
+                prev_task = self.oauth_timeout_tasks.pop(prev_sid, None)
+                if prev_task and not prev_task.done():
+                    prev_task.cancel()
+                await self.github_manager.delete_oauth_session(prev_sid)
+
             self.oauth_pending[session.sid] = session
-            self.oauth_user_sid[(session.group_id, session.qq_id)] = session.sid
+            self.oauth_user_sid[key] = session.sid
             self.oauth_timeout_tasks[session.sid] = asyncio.create_task(
                 self._oauth_timeout_task(session)
             )
@@ -546,6 +581,43 @@ class GitHubStarVerifyPlugin(Star):
                 f"[GitHub Star Verify] 已恢复 {restored} 个未完成的 OAuth 验证会话"
             )
             self._ensure_oauth_poll_loop()
+
+    async def _restore_at_pending(self):
+        """Restore persisted @-mode pending verifications after a plugin reload."""
+        if not self.github_manager:
+            return
+        rows = await self.github_manager.get_at_pending()
+        if not rows:
+            return
+
+        restored = 0
+        for row in rows:
+            gid = str(row["group_id"])
+            uid = str(row["qq_id"])
+            repo = str(row.get("repo") or "")
+            nickname = str(row.get("nickname") or uid)
+            platform_id = str(row.get("platform_id") or "")
+            expires_at = int(row["expires_at"])
+
+            old_task = self.timeout_tasks.pop(uid, None)
+            if old_task and not old_task.done():
+                old_task.cancel()
+
+            self.pending[uid] = self._group_key(gid)
+            self.timeout_tasks[uid] = asyncio.create_task(
+                self._timeout_kick(
+                    uid,
+                    int(gid),
+                    nickname,
+                    repo,
+                    platform_id,
+                    expires_at=expires_at,
+                )
+            )
+            restored += 1
+
+        if restored:
+            logger.info(f"[GitHub Star Verify] 已恢复 {restored} 个未完成的 @验证会话")
 
     async def sync_stargazers(self, repo: str | None = None):
         """Sync GitHub stargazers into SQLite."""
@@ -651,6 +723,9 @@ class GitHubStarVerifyPlugin(Star):
             if old_task and not old_task.done():
                 old_task.cancel()
             cleaned = True
+        if self.github_manager:
+            if await self.github_manager.delete_at_pending(str(gid), str(uid)):
+                cleaned = True
 
         had_oauth = (str(gid), str(uid)) in self.oauth_user_sid
         db_sids: list[str] = []
@@ -1211,9 +1286,23 @@ class GitHubStarVerifyPlugin(Star):
         platform_id = (
             event.get_platform_id() if hasattr(event, "get_platform_id") else ""
         )
+        expires_at = int(time.time()) + self.verification_timeout
+        await self.github_manager.save_at_pending(
+            group_id=self._group_key(gid),
+            qq_id=uid,
+            repo=policy.binding_scope,
+            nickname=nickname,
+            platform_id=platform_id,
+            expires_at=expires_at,
+        )
         task = asyncio.create_task(
             self._timeout_kick(
-                uid, int(gid), nickname, policy.binding_scope, platform_id
+                uid,
+                int(gid),
+                nickname,
+                policy.binding_scope,
+                platform_id,
+                expires_at=expires_at,
             )
         )
         self.timeout_tasks[uid] = task
@@ -1408,19 +1497,22 @@ class GitHubStarVerifyPlugin(Star):
         logger.debug("[GitHub Star Verify] 启动 OAuth 状态轮询任务")
         try:
             while self.oauth_pending:
-                sids = list(self.oauth_pending.keys())
-                results = await self.oauth_client.poll_sessions(sids)
-                for sid, record in results.items():
-                    session = self.oauth_pending.get(sid)
-                    if session is not None:
-                        await self._complete_oauth_verification(session, record)
+                try:
+                    sids = list(self.oauth_pending.keys())
+                    results = await self.oauth_client.poll_sessions(sids)
+                    for sid, record in results.items():
+                        session = self.oauth_pending.get(sid)
+                        if session is not None:
+                            await self._complete_oauth_verification(session, record)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    logger.error(f"[GitHub Star Verify] OAuth 状态轮询循环异常: {e}")
                 if not self.oauth_pending:
                     break
                 await asyncio.sleep(self.oauth_poll_interval)
         except asyncio.CancelledError:
             logger.debug("[GitHub Star Verify] OAuth 状态轮询任务已取消")
-        except Exception as e:
-            logger.error(f"[GitHub Star Verify] OAuth 状态轮询循环异常: {e}")
 
     async def _complete_oauth_verification(
         self, session: PendingOAuthSession, record: dict[str, Any]
@@ -1513,7 +1605,11 @@ class GitHubStarVerifyPlugin(Star):
             self.oauth_user_sid.pop((session.group_id, session.qq_id), None)
 
         timeout_task = self.oauth_timeout_tasks.pop(session.sid, None)
-        if timeout_task and not timeout_task.done():
+        if (
+            timeout_task
+            and timeout_task is not asyncio.current_task()
+            and not timeout_task.done()
+        ):
             timeout_task.cancel()
 
         await self.github_manager.delete_oauth_session(session.sid)
@@ -1564,11 +1660,13 @@ class GitHubStarVerifyPlugin(Star):
     async def _oauth_timeout_task(self, session: PendingOAuthSession) -> None:
         """Handle timeout (and kick for join verification) of an OAuth session."""
         sid = session.sid
+        cancelled = False
         try:
             now = int(time.time())
             if not session.is_join_verify:
                 wait_sec = max(0, session.expires_at - now)
-                await asyncio.sleep(wait_sec)
+                if wait_sec > 0:
+                    await asyncio.sleep(wait_sec)
                 if sid in self.oauth_pending:
                     # Final check before expiring voluntary session.
                     results = await self.oauth_client.poll_sessions([sid])
@@ -1581,63 +1679,101 @@ class GitHubStarVerifyPlugin(Star):
                     )
                 return
 
-            remaining_total = max(0, session.expires_at - now)
-            effective_kick_delay = min(self.kick_delay, max(10, remaining_total // 3))
-            warn_at = session.expires_at - effective_kick_delay
-            wait_before_warn = max(0, warn_at - now)
-            if wait_before_warn > 0:
-                await asyncio.sleep(wait_before_warn)
+            already_expired = session.expires_at <= now
+            if not already_expired:
+                remaining_total = session.expires_at - now
+                effective_kick_delay = min(
+                    self.kick_delay, max(10, remaining_total // 3)
+                )
+                warn_at = session.expires_at - effective_kick_delay
+                wait_before_warn = max(0, warn_at - now)
+                if wait_before_warn > 0:
+                    await asyncio.sleep(wait_before_warn)
 
-            if sid not in self.oauth_pending:
-                return
-
-            # Final poll right before issuing timeout warning.
-            results = await self.oauth_client.poll_sessions([sid])
-            if sid in results and await self._complete_oauth_verification(
-                session, results[sid]
-            ):
-                return
-
-            bot = self._get_bot_client(session.platform_id)
-            if bot is not None:
-                if (
-                    await self._is_user_in_group(bot, session.group_id, session.qq_id)
-                    is False
-                ):
-                    logger.info(
-                        f"[GitHub Star Verify] 用户 {session.qq_id} 已离开群 {session.group_id}，跳过超时警告并清理会话"
-                    )
+                if sid not in self.oauth_pending:
                     return
-                try:
-                    remaining_countdown = max(1, session.expires_at - int(time.time()))
-                    failure_msg = self._safe_format(
-                        self.failure_message,
-                        at_user=f"[CQ:at,qq={session.qq_id}]",
-                        countdown=remaining_countdown,
-                    )
-                    await bot.api.call_action(
-                        "send_group_msg",
-                        group_id=int(session.group_id),
-                        message=failure_msg,
-                    )
-                except Exception as e:
-                    logger.error(f"[GitHub Star Verify] 发送超时警告失败: {e}")
 
-            wait_before_kick = max(0, session.expires_at - int(time.time()))
-            if wait_before_kick > 0:
-                await asyncio.sleep(wait_before_kick)
+                # Final poll right before issuing timeout warning.
+                results = await self.oauth_client.poll_sessions([sid])
+                if sid in results and await self._complete_oauth_verification(
+                    session, results[sid]
+                ):
+                    return
 
-            if sid not in self.oauth_pending:
-                return
+                if await self._is_user_verified_for_purge(
+                    session.group_id, session.qq_id
+                ):
+                    bot = await self._wait_for_bot_client(session.platform_id)
+                    if bot is not None:
+                        try:
+                            await bot.api.call_action(
+                                "set_group_ban",
+                                group_id=int(session.group_id),
+                                user_id=int(session.qq_id),
+                                duration=0,
+                            )
+                        except Exception:
+                            pass
+                    return
 
-            # Last-chance poll before kicking.
+                bot = await self._wait_for_bot_client(session.platform_id)
+                if bot is not None:
+                    if (
+                        await self._is_user_in_group(
+                            bot, session.group_id, session.qq_id
+                        )
+                        is False
+                    ):
+                        logger.info(
+                            f"[GitHub Star Verify] 用户 {session.qq_id} 已离开群 {session.group_id}，跳过超时警告并清理会话"
+                        )
+                        return
+                    try:
+                        remaining_countdown = max(
+                            1, session.expires_at - int(time.time())
+                        )
+                        failure_msg = self._safe_format(
+                            self.failure_message,
+                            at_user=f"[CQ:at,qq={session.qq_id}]",
+                            countdown=remaining_countdown,
+                        )
+                        await bot.api.call_action(
+                            "send_group_msg",
+                            group_id=int(session.group_id),
+                            message=failure_msg,
+                        )
+                    except Exception as e:
+                        logger.error(f"[GitHub Star Verify] 发送超时警告失败: {e}")
+
+                wait_before_kick = max(0, session.expires_at - int(time.time()))
+                if wait_before_kick > 0:
+                    await asyncio.sleep(wait_before_kick)
+
+                if sid not in self.oauth_pending:
+                    return
+
+            # Last-chance poll before kicking (also catches users who verified during downtime).
             results = await self.oauth_client.poll_sessions([sid])
             if sid in results and await self._complete_oauth_verification(
                 session, results[sid]
             ):
                 return
 
-            bot = self._get_bot_client(session.platform_id)
+            if await self._is_user_verified_for_purge(session.group_id, session.qq_id):
+                bot = await self._wait_for_bot_client(session.platform_id)
+                if bot is not None:
+                    try:
+                        await bot.api.call_action(
+                            "set_group_ban",
+                            group_id=int(session.group_id),
+                            user_id=int(session.qq_id),
+                            duration=0,
+                        )
+                    except Exception:
+                        pass
+                return
+
+            bot = await self._wait_for_bot_client(session.platform_id)
             if bot is not None:
                 if (
                     await self._is_user_in_group(bot, session.group_id, session.qq_id)
@@ -1669,16 +1805,24 @@ class GitHubStarVerifyPlugin(Star):
                     logger.error(
                         f"[GitHub Star Verify] 踢出 OAuth 超时用户 {session.qq_id} 时发生错误: {e}"
                     )
+            else:
+                logger.warning(
+                    f"[GitHub Star Verify] OAuth 会话到期但未找到可用 bot 客户端，跳过踢出 {session.qq_id}"
+                )
 
         except asyncio.CancelledError:
+            cancelled = True
             logger.debug(f"[GitHub Star Verify] OAuth 超时任务已取消: sid={sid}")
         finally:
-            self.oauth_pending.pop(sid, None)
-            if self.oauth_user_sid.get((session.group_id, session.qq_id)) == sid:
-                self.oauth_user_sid.pop((session.group_id, session.qq_id), None)
-            self.oauth_timeout_tasks.pop(sid, None)
-            if self.github_manager:
-                await self.github_manager.delete_oauth_session(sid)
+            if self.oauth_timeout_tasks.get(sid) is asyncio.current_task():
+                self.oauth_timeout_tasks.pop(sid, None)
+            # Keep SQLite session intact when cancelled during plugin reload/shutdown.
+            if not cancelled and not self._shutting_down:
+                self.oauth_pending.pop(sid, None)
+                if self.oauth_user_sid.get((session.group_id, session.qq_id)) == sid:
+                    self.oauth_user_sid.pop((session.group_id, session.qq_id), None)
+                if self.github_manager:
+                    await self.github_manager.delete_oauth_session(sid)
 
     async def _process_verification_message(self, event: AstrMessageEvent):
         """Process group chat @bot GitHub verification messages (at mode)."""
@@ -1781,6 +1925,8 @@ class GitHubStarVerifyPlugin(Star):
             task.cancel()
 
         self.pending.pop(uid, None)
+        await self.github_manager.delete_at_pending(gid, uid)
+        await self._cancel_satisfied_purges_for_qq(uid)
 
         welcome_msg = self._safe_format(
             self.welcome_message,
@@ -1870,19 +2016,42 @@ class GitHubStarVerifyPlugin(Star):
             )
 
     async def _timeout_kick(
-        self, uid: str, gid: int, nickname: str, repo: str, platform_id: str = ""
+        self,
+        uid: str,
+        gid: int,
+        nickname: str,
+        repo: str,
+        platform_id: str = "",
+        *,
+        expires_at: int | None = None,
     ):
         """Kick a user after timeout in legacy @ mode."""
+        cancelled = False
         try:
-            await asyncio.sleep(self.verification_timeout)
+            wait_sec = (
+                max(0, int(expires_at) - int(time.time()))
+                if expires_at is not None
+                else self.verification_timeout
+            )
+            if wait_sec > 0:
+                await asyncio.sleep(wait_sec)
 
             if uid not in self.pending:
                 return
 
-            bot = self._get_bot_client(platform_id)
+            if await self._is_user_verified_for_purge(str(gid), uid):
+                return
+
+            bot = await self._wait_for_bot_client(platform_id)
             if bot is None:
                 logger.error(
                     "[GitHub Star Verify] 未找到 aiocqhttp 客户端，无法执行超时踢人"
+                )
+                return
+
+            if await self._is_user_in_group(bot, str(gid), uid) is False:
+                logger.info(
+                    f"[GitHub Star Verify] 用户 {uid} 已离开群 {gid}，跳过 @验证超时踢出"
                 )
                 return
 
@@ -1899,6 +2068,12 @@ class GitHubStarVerifyPlugin(Star):
                 await asyncio.sleep(self.kick_delay)
 
                 if uid not in self.pending:
+                    return
+
+                if await self._is_user_verified_for_purge(str(gid), uid):
+                    return
+
+                if await self._is_user_in_group(bot, str(gid), uid) is False:
                     return
 
                 await bot.api.call_action(
@@ -1920,10 +2095,15 @@ class GitHubStarVerifyPlugin(Star):
                 logger.error(f"[GitHub Star Verify] 踢出用户 {uid} 时发生错误: {e}")
 
         except asyncio.CancelledError:
-            logger.info(f"[GitHub Star Verify] 用户 {uid} 验证成功，踢出任务已取消")
+            cancelled = True
+            logger.debug(f"[GitHub Star Verify] 用户 {uid} 的 @验证超时任务已取消")
         finally:
-            self.pending.pop(uid, None)
-            self.timeout_tasks.pop(uid, None)
+            if self.timeout_tasks.get(uid) is asyncio.current_task():
+                self.timeout_tasks.pop(uid, None)
+            if not cancelled and not self._shutting_down:
+                self.pending.pop(uid, None)
+                if self.github_manager:
+                    await self.github_manager.delete_at_pending(str(gid), uid)
 
     @staticmethod
     def _parse_duration_seconds(raw: str, default_seconds: int) -> int | None:
@@ -2008,9 +2188,7 @@ class GitHubStarVerifyPlugin(Star):
             platform_id = str(row.get("platform_id") or "")
             deadline = int(row["deadline"])
             self._schedule_purge_target(gid, uid, nickname, platform_id, deadline)
-        logger.info(
-            f"[GitHub Star Verify] 已恢复 {len(targets)} 条大清洗待验证任务"
-        )
+        logger.info(f"[GitHub Star Verify] 已恢复 {len(targets)} 条大清洗待验证任务")
 
     def _schedule_purge_target(
         self,
@@ -2025,7 +2203,9 @@ class GitHubStarVerifyPlugin(Star):
         if old_task and not old_task.done():
             old_task.cancel()
         task = asyncio.create_task(
-            self._purge_timeout_task(str(gid), str(uid), nickname, platform_id, deadline)
+            self._purge_timeout_task(
+                str(gid), str(uid), nickname, platform_id, deadline
+            )
         )
         self._purge_tasks[key] = task
 
@@ -2086,11 +2266,9 @@ class GitHubStarVerifyPlugin(Star):
                     if isinstance(member_resp, dict)
                     else {}
                 )
-                if (
-                    isinstance(member_info, dict)
-                    and str(member_info.get("role") or "member").lower()
-                    in {"owner", "admin"}
-                ):
+                if isinstance(member_info, dict) and str(
+                    member_info.get("role") or "member"
+                ).lower() in {"owner", "admin"}:
                     await self.github_manager.remove_purge_target(gid, uid)
                     return
             except Exception:
@@ -2113,9 +2291,7 @@ class GitHubStarVerifyPlugin(Star):
                     f"[GitHub Star Verify] 大清洗到期，已将未验证成员 {nickname}({uid}) 移出群 {gid}"
                 )
             except Exception as e:
-                logger.error(
-                    f"[GitHub Star Verify] 大清洗踢出成员 {uid} 失败: {e}"
-                )
+                logger.error(f"[GitHub Star Verify] 大清洗踢出成员 {uid} 失败: {e}")
             finally:
                 await self.github_manager.remove_purge_target(gid, uid)
         except asyncio.CancelledError:
@@ -2240,9 +2416,7 @@ class GitHubStarVerifyPlugin(Star):
                 yield event.plain_result(f"ℹ️ {target_qq} 不在动态白名单中。")
             return
 
-        yield event.plain_result(
-            "用法：/github whitelist <add|remove|list> [@群友|QQ]"
-        )
+        yield event.plain_result("用法：/github whitelist <add|remove|list> [@群友|QQ]")
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @github_commands.command("purge", alias={"清洗", "大清洗"})
@@ -2313,9 +2487,7 @@ class GitHubStarVerifyPlugin(Star):
         bot_id = str(event.get_self_id() or "")
 
         try:
-            resp = await bot.api.call_action(
-                "get_group_member_list", group_id=int(gid)
-            )
+            resp = await bot.api.call_action("get_group_member_list", group_id=int(gid))
         except Exception as e:
             yield event.plain_result(f"❌ 获取群成员列表失败：{e}")
             return
@@ -2364,13 +2536,9 @@ class GitHubStarVerifyPlugin(Star):
                 f"👀 大清洗预览（未启动）：共 {len(pending_targets)} 位成员待验证"
             ]
             for idx, item in enumerate(pending_targets[:30], start=1):
-                preview_lines.append(
-                    f"{idx}. {item['nickname']}（{item['qq_id']}）"
-                )
+                preview_lines.append(f"{idx}. {item['nickname']}（{item['qq_id']}）")
             if len(pending_targets) > 30:
-                preview_lines.append(
-                    f"……其余 {len(pending_targets) - 30} 人已省略"
-                )
+                preview_lines.append(f"……其余 {len(pending_targets) - 30} 人已省略")
             yield event.plain_result("\n".join(preview_lines))
             return
 
@@ -2536,10 +2704,13 @@ class GitHubStarVerifyPlugin(Star):
             lines.append(f"🔐 [OAuth 模式] 等待中 ({len(self.oauth_pending)}):")
             for s in self.oauth_pending.values():
                 remain = max(0, s.expires_at - now)
+                remain_text = (
+                    _format_duration_zh(remain) if remain >= 60 else f"{remain}s"
+                )
                 kind = "入群禁言" if s.is_join_verify else "自助绑定"
                 exp_id = s.expected_github_id or "不限"
                 lines.append(
-                    f"  - QQ {s.qq_id} (群 {s.group_id}, {kind}, 预期: {exp_id}, 剩余 {remain}s)"
+                    f"  - QQ {s.qq_id} (群 {s.group_id}, {kind}, 预期: {exp_id}, 剩余 {remain_text})"
                 )
 
         if pruned_count:
@@ -3071,7 +3242,9 @@ class GitHubStarVerifyPlugin(Star):
         gid = str(group_id) if group_id else ""
         policy = await self.get_group_policy(group_id)
         repo_for_bind = (
-            policy.repo if (policy.enabled and policy.require_star and policy.repo) else ""
+            policy.repo
+            if (policy.enabled and policy.require_star and policy.repo)
+            else ""
         )
 
         ok, reason = await self.github_manager.bind_verified_github_qq_to_repo(
@@ -3083,7 +3256,9 @@ class GitHubStarVerifyPlugin(Star):
                     f"❌ GitHub 用户 {github_username} 已被其他 QQ 号绑定。"
                 )
             elif reason == "already_bound_qq":
-                bound_gh = await self.github_manager.get_github_id_for_qq(target_qq) or ""
+                bound_gh = (
+                    await self.github_manager.get_github_id_for_qq(target_qq) or ""
+                )
                 yield event.plain_result(
                     f"❌ QQ {target_qq} 已绑定 GitHub 用户 {bound_gh}，一个 QQ 只能对应一个 GitHub 账号。"
                 )
